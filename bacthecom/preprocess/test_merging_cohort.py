@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from merging_cohort import (
-    DEFAULT_CONFIG, EPISODE_KEYS, TREATMENT_FIELDS, attach_treatments,
+    DEFAULT_CONFIG, EPISODE_KEYS, TREATMENT_FIELDS, attach_treatments, attach_previous_microbiology, attach_dated_previous_microbiology,
     clinical_recoding, group_episodes, load_config, merge_cohorts,
     normalize_frame, read_sheet, select_reviewed,
 )
@@ -31,6 +31,55 @@ class MergeTests(unittest.TestCase):
                    temperatura=37, somnolencia_estupor_coma='normal')
         row.update(changes)
         return row
+
+    def test_confirmed_previous_sheet_does_not_replace_current_organism(self):
+        frame = self.normalize(pd.DataFrame([self.episode(
+            microorganismo='E. coli', microorganism_episodio_previo_1='S. aureus',
+            fecha_episodio_previo_1='2025-12-01')]))
+        treatment = self.normalize(pd.DataFrame([
+            self.episode(microorganismo='K. pneumoniae', fenotipo_resistencia='BLEE'),
+            self.episode(microorganismo='K. pneumoniae', fenotipo_resistencia='BLEE')]))
+        audit = {}
+        result = attach_previous_microbiology(frame, treatment, 'tratamiento_previo', audit)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result.loc[0, 'microorganismo'], 'E. coli')
+        self.assertEqual(result.loc[0, 'microorganism_episodio_previo_1'], 'S. aureus')
+        self.assertEqual(result.loc[0, 'microorganism_episodio_previo_2'], 'K. pneumoniae')
+        self.assertTrue(pd.isna(result.loc[0, 'fecha_episodio_previo_2']))
+        self.assertNotIn('microorganism_episodio_previo_3', result)
+        self.assertEqual(result.loc[0, 'microbiology_prev_source_sheet_2'], 'tratamiento_previo')
+        self.assertEqual(audit['previous_microbiology']['distinct_parent_isolate_records'], 1)
+
+    def test_all_treatment_history_hospitals_use_source_culture_dates(self):
+        for hospital in ['ryc', 'vh', 'vr']:
+            self.assertEqual(self.config['hospitals'][hospital]['previous_microbiology_date_policy'], 'patient_prior_culture')
+
+    def test_dated_history_links_across_admissions_and_drives_windows(self):
+        from preprocess_merged_csv import infection_history_features
+        import yaml
+        index_date = pd.Timestamp('2026-06-01')
+        rows, history = [], []
+        for i, days in enumerate([1, 30, 31, 90, 91, 0, -1]):
+            patient = str(i)
+            rows.append(self.episode(record_id=patient, fecha_ingreso='2026-06-01', fecha_hemocultivo=index_date, id_hemocultivo='current'))
+            history.append(self.episode(record_id=patient, fecha_ingreso='2025-01-01', fecha_hemocultivo=index_date - pd.Timedelta(days=days), id_hemocultivo='previous'))
+        current = self.normalize(pd.DataFrame(rows))
+        treatment = self.normalize(pd.DataFrame(history + [history[0]]))
+        audit = {}
+        merged = attach_dated_previous_microbiology(current, treatment, 'tratamiento_previo', audit)
+        self.assertEqual(len(merged), len(current))
+        self.assertNotIn('microorganism_episodio_previo_2', merged)
+        # Date parser receives the ISO representation used by the merged CSV.
+        for col in merged:
+            if col.startswith('fecha_'):
+                merged[col] = merged[col].dt.strftime('%Y-%m-%d')
+        cfg = yaml.safe_load(DEFAULT_CONFIG.with_name('preprocess_bacthecom.yml').read_text())
+        features, _ = infection_history_features(merged, cfg['merged_csv'])
+        self.assertEqual(features.prev_infec_30d_yes_no.fillna(-1).tolist(), [1, 1, 0, 0, 0, -1, -1])
+        self.assertEqual(features.prev_infec_90d_yes_no.fillna(-1).tolist(), [1, 1, 1, 1, 0, -1, -1])
+        self.assertEqual(features.prev_infec_dias_desde_ultima.iloc[:5].tolist(), [1, 30, 31, 90, 91])
+        self.assertEqual(audit['previous_microbiology']['distinct_parent_isolate_records'], 5)
+        self.assertEqual(merged.loc[0, 'microbiology_prev_source_rows_1'], '2; 9')
 
     def test_review_join_is_identity_based_not_position(self):
         frame = self.normalize(pd.DataFrame([self.episode(), self.episode(record_id='002')]))
@@ -70,9 +119,18 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(result.loc[0, 'dias_trat_antimicrobiano_2'], 5)
         self.assertEqual(result.loc[0, 'fecha_inicio_antib_previo_2'], pd.Timestamp('2025-12-25'))
         self.assertTrue(pd.isna(result.loc[1, 'antimicrobiano_previo_1']))
+        self.assertEqual(result.treatment_history_matched.tolist(), [1, 0])
         bad = self.normalize(pd.DataFrame(rows)).assign(record_id='missing')
         with self.assertRaisesRegex(ValueError, 'unmatched parent'):
             attach_treatments(frame, bad, 'long', {})
+
+    def test_same_day_history_match_preserves_any_link(self):
+        frame = self.normalize(pd.DataFrame([
+            self.episode(id_hemocultivo='C1'), self.episode(id_hemocultivo='C2')]))
+        frame['treatment_history_matched'] = [0, 1]
+        result = group_episodes(frame, 'ryc', self.config, {})
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result.treatment_history_matched.iloc[0], 1)
 
     def test_wide_join_prevents_row_multiplication(self):
         frame = self.normalize(pd.DataFrame([self.episode()]))
@@ -121,7 +179,7 @@ class MergeTests(unittest.TestCase):
         clinical = clinical_recoding(pd.DataFrame({'sexo': ['HOMBRE', None],
             'somnolencia_estupor_coma': ['normal', None], 'creatinina': ['<0,4', 'bad']}),
             self.config['hospitals']['vr'], self.config, {})
-        self.assertTrue(pd.isna(clinical.loc[1, 'somnolencia_estupor_coma']))
+        self.assertEqual(clinical.loc[1, 'somnolencia_estupor_coma'], 0)
         self.assertAlmostEqual(clinical.loc[0, 'creatinina'], 0.4 / 2**0.5)
 
     def test_conflicting_clinical_values_can_fail_or_be_audited(self):
@@ -159,7 +217,7 @@ class MergeTests(unittest.TestCase):
         frames = {}
         for h in self.config['hospitals']:
             frame = self.normalize(pd.DataFrame([self.episode()]))
-            frame['hospital_cohort'] = h
+            frame['hospital'] = h
             frame['episode_id'] = h
             if h == 'ryc':
                 frame['antimicrobiano_previo_28'] = 'meropenem'
@@ -173,7 +231,7 @@ class MergeTests(unittest.TestCase):
              patch('merging_cohort.clinical_recoding', side_effect=lambda f, *a: f), \
              patch('merging_cohort.group_episodes', side_effect=lambda f, *a: f):
             merged, audit = merge_cohorts(Path('.'), config)
-        self.assertEqual(merged.loc[merged.hospital_cohort.eq('ryc'), 'antimicrobiano_previo_28'].iloc[0], 'meropenem')
+        self.assertEqual(merged.loc[merged.hospital.eq('ryc'), 'antimicrobiano_previo_28'].iloc[0], 'meropenem')
         self.assertIn('antimicrobiano_previo_28', audit['hospitals']['vr']['columns_added_as_missing'])
 
     def test_four_xlsx_merge_and_downstream_preprocessing(self):
@@ -192,9 +250,9 @@ class MergeTests(unittest.TestCase):
             pp_config = yaml.safe_load(pp_config_path.read_text())
             _, _, filtered, _ = preprocess_csv(source, directory / 'processed.csv', pp_config, pp_config_path)
             self.assertEqual(len(filtered), 4)
-            self.assertEqual(filtered.loc[0, 'antib_prev_Penicilinas'], 1)
-            self.assertEqual(filtered.loc[1, 'antib_prev_Carbapenemas'], 1)
-            self.assertEqual(filtered.loc[0, 'dias_desde_ultimo_antib'], 4)
+            self.assertEqual(filtered.loc[0, 'prev_antib_Penicilinas'], 1)
+            self.assertEqual(filtered.loc[1, 'prev_antib_Carbapenemas'], 1)
+            self.assertNotIn('prev_antib_dias_desde_ultimo', filtered)
             self.assertIn('infec_Ecoli', filtered)
             config_path = directory / 'merge.yml'
             config_path.write_text(yaml.safe_dump(config))

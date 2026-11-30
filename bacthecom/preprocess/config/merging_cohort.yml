@@ -1,7 +1,8 @@
-# Workbook/review paths are relative to --raw-dir. Four hospitals from the notebook.
+# Workbook/review paths are relative to --raw-dir unless absolute. The HUSC
+# source is a finalized flat workbook and has no separate review workbook.
 reference_hospital: vr
-# Preserve extra antibiotic slots rather than truncate them to the VR layout.
-schema_policy: reference_plus_treatment_slots
+# Preserve all historical microbiology and antibiotic slots across hospitals.
+schema_policy: reference_plus_history_and_treatment_slots
 follow_up_days: 30
 apply_gap_rule_after_review: true
 # Notebook uses first nonmissing clinical values. Every conflict is audited.
@@ -15,15 +16,22 @@ hospitals:
   vh:
     file: datos_BactHeCom_HUVH_v7_final.xlsx
     sheet: Hoja1
+    # Data owner confirms organisms on this sheet describe prior infections.
+    treatment_microbiology_role: previous_infection
     treatment_sheet: tratamiento_antibiotico_previo
+    previous_microbiology_date_policy: patient_prior_culture
     treatment_layout: wide
     review_file: 20260918_RE__Episodios_bacteriemia_centros/hemocultivos_clasificados_HUVH.xlsx
     use_x1000_counts: true
     sex_map: {M: 0, F: 1}
   ryc:
-    file: datos_BactHeCom_HURyC_v4_final.xlsx
+    file: datos_BactHeCom_HURyC_v5_final.xlsx
     sheet: Hoja1
+    # Data owner confirms organisms on this sheet describe prior infections.
+    treatment_microbiology_role: previous_infection
     treatment_sheet: tratamiento_previo
+    # Compare prior culture dates to Hoja1 for the same patient, across admissions.
+    previous_microbiology_date_policy: patient_prior_culture
     treatment_layout: long
     review_file: 20260918_RE__Episodios_bacteriemia_centros/hemocultivos_clasificados_HURyC.xlsx
     sex_map: {HOMBRE: 0, MUJER: 1}
@@ -34,16 +42,25 @@ hospitals:
     review_file: 20260918_RE__Episodios_bacteriemia_centros/hemocultivos_clasificados_HURS.xlsx
     sex_map: {HOMBRE: 0, MUJER: 1}
   vr:
-    file: datos_BactHeCom_HUVR_v11_final.xlsx
+    file: datos_BactHeCom_HUVR_v12_final.xlsx
     sheet: Hoja1
+    # Data owner confirms organisms on this sheet describe prior infections.
+    treatment_microbiology_role: previous_infection
     treatment_sheet: tratamiento_antibiotico_previo
+    previous_microbiology_date_policy: patient_prior_culture
     treatment_layout: wide
     review_file: 20260918_RE__Episodios_bacteriemia_centros/hemocultivos_clasificados_HUVR.xlsx
     sex_map: {HOMBRE: 0, MUJER: 1}
-# All four source sheets place transplant TOS before the cough symptom tos.
-# Explicit occurrence roles prevent silently dropping either distinct field.
-duplicate_column_roles:
-  tos: [trasplante_organo_solido, tos]
+  sc:
+    file: /data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/RAW/datos_BactHeCom_HUSC_Final_v6_final.xlsx
+    sheet: Hoja1
+    # This finalized export contains the episode/reviewed information in one
+    # flat sheet; there is no separate Hemocultivos review workbook.
+    review_file: null
+    treatment_layout: none
+    sex_map: {M: 0, F: 1}
+# Existing source sheets place transplant TOS before the cough symptom tos.
+# HUSC also repeats several microbiology/treatment descriptors by section.
 column_aliases:
   cirugia_con_implante: cirugia_previa_con_implante
   cirugia_sin_implante: cirugia_previa_sin_implante
@@ -58,4 +75,89 @@ column_aliases:
   resultado_antibiograma_r_cmi: resultado_antibiograma_hemocultivo_r_cmi
   resultado_antibiograma_s: resultado_antibiograma_hemocultivo_s
   resultado_antibiograma_s_cmi: resultado_antibiograma_hemocultivo_s_cmi
+  fecha_de_ingreso: fecha_ingreso
+  fecha_de_nacimiento: fecha_nacimiento
+  codigo_postal_de_residencia: codigo_postal
+  tipo_hepatopatia: tipo_hepatopatia
+  causa_de_la_inmunosupresion: causa_inmunosupresion
+  fecha_comienzo_sintoma: fecha_inicio_sintoma
+  leucocitos_totales_(cells/ul): leucocitos
+  neutrófilos_(cells/ul): neutrofilos
+  linfocitos_(cells/ul): linfocitos
+  hemoglobina_(g/dl): hemoglobina
+  plaquetas_(cells/ul): plaquetas
+  ast_(u/l): ast
+  alt_(u/l): alt
+  fosfatasa_alcalina_(iu/l): fosfatasa_alcalina
+  ldh_(u/l): ldh
+  bilirrubina_total_(mg/dl): bilirrubina_total
+  bilirrubina_directa_(mg/dl): bilirrubina_directa
+  creatinina_(mg/dl): creatinina
+  lactato_serico_>_2_mmol/l_(>18_mg/dl): lactato_serico
+  pcr_(proteina_c_reactiva)_(mg/l): proteina_c_reactiva
+  hospitalizacion_previa_(año_previo): hospit_ano_previo
+  hospitalizacion_previa_(último_mes): hospit_mes_previo
+  hospitalizacion_previa_en_uci_(año_previo): hospit_ano_previo_uci
+  portador_de_cateter_venoso: cateter_venoso
+  portador_de_sonda_urinaria: sonda_urinaria
+  portador_de_sonda_nasogastrica: sonda_nasogastrica
+  portador_de_derivacion_ventriculoperitoneal: derivacion_ventriculoper
+  portador_de_valvula_protesica_cardiaca: valvula_prot_cardiaca
+  portador_de_otros_dispositivos: portador_otros_disposit
+  fecha_del_episodio: fecha_episodio_previo_1
+  especimen: especimen_previo_1
+  cultivo: cultivo_previo_1
+  fecha_de_administracion: fecha_inicio_antib_previo_1
+  antimicrobiano_usado: antimicrobiano_previo_1
+  dias_de_tratamiento_del_antimicrobiano: dias_trat_antimicrobiano_1
+  id_del_hemocultivo: id_hemocultivo
+  fecha_de_extraccion_del_hemocultivo: fecha_hemocultivo
+  ¿hemocultivo_positivo?: hemo_positivo_si_no
+  fecha_de_resultado_antibiograma_del_hemocultivo: fecha_resultado_antibiograma_hemocultivo
+  resultado_del_antibiograma_del_hemocultivo_=_r: resultado_antibiograma_hemocultivo_r
+  resultado_del_antibiograma_del_hemocultivo_=_i: resultado_antibiograma_hemocultivo_i
+  resultado_del_antibiograma_del_hemocultivo_=_s: resultado_antibiograma_hemocultivo_s
+  resultado_del_antibiograma_del_hemocultivo_=_r_-_cmi: resultado_antibiograma_hemocultivo_r_cmi
+  resultado_del_antibiograma_del_hemocultivo_=_i_-_cmi: resultado_antibiograma_hemocultivo_i_cmi
+  resultado_del_antibiograma_del_hemocultivo_=_s_-_cmi: resultado_antibiograma_hemocultivo_s_cmi
+  tipo_de_cultivo: especimen_otros_1
+  id_del_cultivo: id_otros_cultivos_1
+  fecha_de_extraccion_otro_cultivo: fecha_otros_cultivos_1
+  antimicrobiano_empirico_elegido: antimicrobiano_empirico_1
+  antimicrobiano_dirigido_elegido: antimicrobiano_dirigido_1
+  mortalidad_(en_cualquier_momento): mortalidad
+  fecha_exitus: fecha_mortalidad
+  fecha_de_alta: fecha_alta
+  duración_de_la_hospitalizacion: duracion_hospitalizacion
+  ingreso_en_uci: uci_por_el_episodio
+  fecha_ingreso_uci: fecha_ingreso_uci
+  fecha_salida_uci: fecha_salida_uci
+  duración_de_la_estancia_en_uci: duracion_uci
+  trasplante_organo_solido: tos
+  trasplante_progenitores_hematopoyeticos: tph
+  clasificación_quemadura: clasificacion_quemadura
+  gran_quemado_(>30%_superficie_corporal): gran_quemado
+  barthel__inf_90: barthel_inf_90
+  shock_septico: shock_septico
+  qsofa: qsofa
+
+# HUSC repeats descriptors in its prior-infection, current-hemoculture and
+# other-culture sections. Occurrence order is the order in Hoja1.
+duplicate_column_roles:
+  tos: [trasplante_organo_solido, tos]
+  microorganismo: [microorganism_episodio_previo_1, microorganismo, microorganismo_otros_cult_1]
+  fenotipo_de_resistencia: [feno_resist_infec_prev_1, fenotipo_resistencia, fenotipo_resistencia_otros_1]
+  resultado_del_antibiograma_=_r: [resultado_antibiograma_infec_previa_r_1, resultado_antibiograma_otros_r_1]
+  resultado_del_antibiograma_=_i: [resultado_antibiograma_infec_previa_i_1, resultado_antibiograma_otros_i_1]
+  resultado_del_antibiograma_=_s: [resultado_antibiograma_infec_previa_s_1, resultado_antibiograma_otros_s_1]
+  resultado_del_antibiograma_=_r_-_cmi: [resultado_antibiograma_infec_previa_r_cmi_1, resultado_antibiograma_otros_r_cmi_1]
+  resultado_del_antibiograma_=_i_-_cmi: [resultado_antibiograma_infec_previa_i_cmi_1, resultado_antibiograma_otros_i_cmi_1]
+  resultado_del_antibiograma_=_s_-_cmi: [resultado_antibiograma_infec_previa_s_cmi_1, resultado_antibiograma_otros_s_cmi_1]
+  infeccion_nosocomial_/_iras: [iras_nosocomial, iras_nosocomial_otros_1]
+  area_de_hospitalizacion: [area_hosp, area_hosp_otros_1]
+  ¿microorganismo_resistente?: [microorganismo_resistente_previo_1, microorganismo_resistente, microorganismo_resistente_otros_1]
+  dosis: [dosis_antibiotico_emp_1, dosis_antibiotico_dir_1]
+  intervalo: [intervalo_antibiotico_emp_1, intervalo_antibiotico_dir_1]
+  via_de_administracion: [via_administ_antib_prev_1, via_administracion_antib_emp_1, via_administracion_antib_dir_1]
+  fecha_de_inicio_tratamiento: [fecha_inicio_tto_emp_1, fecha_inicio_tto_dir_1]
 numeric_columns: [edad, temperatura, frec_cardiaca, frecuencia_respiratoria, tension_arterial_sist, tension_arterial_diast, saturacion_po2, leucocitos, neutrofilos, linfocitos, hemoglobina, plaquetas, ast, alt, fosfatasa_alcalina, ldh, bilirrubina_total, bilirrubina_directa, creatinina, lactato_serico, proteina_c_reactiva]

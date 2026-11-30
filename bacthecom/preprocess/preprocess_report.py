@@ -51,9 +51,8 @@ DEFAULT_REPORT_CONFIG = {
         "Preprocessing report for the BACTHECOM mortality prediction workflow. "
         "The pipeline creates one row per admission and selected first hemoculture, "
         "identified by record_id, fecha_ingreso, and fecha_hemocultivo. "
-        "The modelling workflow is staged: first predicting any mortality, then "
-        "predicting early mortality using either 14-day or 30-day mortality, "
-        "referenced to the admission date."
+        "Mortality-window targets are defined independently for direct prediction "
+        "benchmarks; 14-day and 30-day outcomes are referenced to admission date."
     ),
     "exclude_plot_stages": ["_pipeline_run"],
     "domain_by_stage": {
@@ -98,6 +97,11 @@ DEFAULT_REPORT_CONFIG = {
                 "1": "30-day mortality",
             },
         },
+        {
+            "model": "Hospitalization duration",
+            "target_column": "duracion_hospitalizacion",
+            "notes": "Regression target in days from the supplied hospitalization-duration field.",
+        },
     ],
     "target_evolution": [
         {
@@ -128,6 +132,13 @@ DEFAULT_REPORT_CONFIG = {
             "count_mode": "single",
             "notes": "Admission-referenced 30-day mortality target.",
         },
+        {
+            "domain": "Episode duration",
+            "target_version": "Hospitalization duration",
+            "target_columns": ["duracion_hospitalizacion"],
+            "count_mode": "single",
+            "notes": "Regression target in days from the supplied hospitalization-duration field.",
+        },
     ],
     "prediction_detail_sections": [
         {
@@ -157,6 +168,11 @@ DEFAULT_REPORT_CONFIG = {
                 "0": "No 30-day mortality",
                 "1": "30-day mortality",
             },
+        },
+        {
+            "section": "Hospitalization duration",
+            "description": "Regression target in days from the supplied hospitalization-duration field.",
+            "target_column": "duracion_hospitalizacion",
         },
     ],
 }
@@ -342,6 +358,41 @@ def feature_categories(columns, rules, detailed_logs, domain_by_stage):
                                for pattern in rule.get("patterns", []))), None)
         result[column] = matched or infer_source_domain(stages.get(column), domain_by_stage)
     return result
+
+
+def feature_type(column, values, schema):
+    """Prefer declared semantics; use observed values only as a fallback."""
+    settings = schema.get("config", {}).get("merged_csv", {})
+    if column in schema.get("target_columns", []):
+        return "binary"
+    if column == "hospital":
+        return "categorical"
+    if column.startswith("fecha_") or pd.api.types.is_datetime64_any_dtype(values.dtype):
+        return "datetime"
+    identifiers = set(schema.get("identifier_columns", [])) | set(schema.get("metadata_columns", []))
+    if column in identifiers or column in {"record_id", "episode_id", "patient_group", "row_number"} or column.startswith("id_"):
+        return "identifier"
+    if column in schema.get("categorical_levels", {}) or column in settings.get("categorical_columns", []) or column == "hospital":
+        return "categorical"
+    if column.endswith(("_slots", "_counts")) or "_num_" in column or column.startswith("num_") or column == "carga_dispositivos":
+        return "discrete"
+    if column in settings.get("numeric_columns", []) or column in settings.get("nonnegative_columns", []) or "_dias_desde_" in column or column.endswith("_dias"):
+        return "continuous"
+    binary = set(schema.get("clinical_rules", {}).get("binary_rules", {})) | set(schema.get("target_columns", []))
+    if column in binary or column in {"cancer_yes_no", "hepatopatia_yes_no", "foco_desconocido"} or "__" in column:
+        return "binary"
+    if column in schema.get("engineered_feature_definitions", {}) or column.startswith(("prev_antib_", "prev_infec_", "prev_resist_", "prev_hospit_")):
+        return "binary"
+    observed = values.dropna()
+    if observed.empty:
+        return "unknown"
+    tokens = observed.astype(str).str.strip().str.lower()
+    if tokens.isin(["0", "1", "0.0", "1.0", "true", "false", "si", "sí", "no", "yes"]).all():
+        return "binary"
+    numeric = pd.to_numeric(observed, errors="coerce")
+    if numeric.notna().all():
+        return "continuous"
+    return "categorical"
 
 
 def write_missingness_chart_png(df, *, output_path, colors, limit=25):
@@ -1240,10 +1291,12 @@ def build_report(
     plot_options = report_config.get("clinical_plots", {})
     predictors = filtered_df
     predictor_columns = []
+    schema = {}
     if filtered_df is not None:
         schema_path = filtered_dataset_path.with_name(filtered_dataset_path.stem.removesuffix("_filtered") + "_schema.json")
         if schema_path.exists():
-            predictor_columns = json.loads(schema_path.read_text())["predictor_columns"]
+            schema = json.loads(schema_path.read_text())
+            predictor_columns = schema["predictor_columns"]
             missing = set(predictor_columns) - set(filtered_df)
             if missing:
                 raise ValueError(f"Schema predictors missing from filtered table: {sorted(missing)}")
@@ -1253,6 +1306,7 @@ def build_report(
             predictor_columns = [c for c in filtered_df if c not in targets and mapping[c] not in excluded]
         predictors = filtered_df[predictor_columns]
     membership = pd.DataFrame([{"feature": c, "category": mapping[c],
+        "type": feature_type(c, filtered_df[c] if filtered_df is not None and c in filtered_df else full_df[c], schema),
         "in_filtered": filtered_df is not None and c in filtered_df,
         "is_predictor": c in predictor_columns} for c in all_columns])
     membership.to_csv(tables_dir / "feature_categories.csv", index=False)
@@ -1414,6 +1468,8 @@ def build_report(
             output_path=tables_dir / "summary_excel_file.xlsx",
             domain_by_stage=domain_by_stage,
             feature_domain_map=mapping,
+            detailed_logs=detailed_logs,
+            filtered_columns=list(filtered_df.columns) if filtered_df is not None else None,
         )
 
 

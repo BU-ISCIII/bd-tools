@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import re
 import sqlite3
 import subprocess
 import unicodedata
@@ -11,7 +12,6 @@ try:
     import yaml
 except ImportError:  # pragma: no cover
     yaml = None
-from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -19,12 +19,20 @@ from typing import Any, Iterable
 import numpy as np
 import pandas as pd
 
+# Reuse the YAML-driven clinical adjudication used by the merged-CSV path.
+# The SQLite path must apply the same episode-level microorganism resolution.
+try:
+    from preprocess_merged_csv import resolve_polymicrobial_episodes, slug
+except ImportError:  # pragma: no cover - package import path
+    from .preprocess_merged_csv import resolve_polymicrobial_episodes, slug
+
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = ROOT_DIR.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "playground" / "db_bacthecom.db"
 DEFAULT_OUTPUT_PATH = PROJECT_ROOT / "playground" / "preprocess_bacthecom_mortality.csv"
 DEFAULT_CONFIG_PATH = ROOT_DIR / "config" / "preprocess_bacthecom.yml"
+
 # Final ML row definition: one row per patient admission and the selected blood-culture date.
 # The selected blood culture is the earliest fecha_hemocultivo on/after admission,
 # allowing a 2-day pre-admission buffer.
@@ -86,6 +94,15 @@ def normalize_text(value: Any) -> str:
     for token in ["/", "+", "(", ")", ",", "-", "_"]:
         text = text.replace(token, " ")
     return " ".join(text.lower().strip().split())
+
+
+def microbiology_options(config: dict[str, Any]) -> dict[str, Any]:
+    """Read microbiology settings from the canonical merged_csv config block."""
+    return config.get("microbiology") or config.get("merged_csv", {}).get("microbiology", {})
+
+
+def merged_csv_options(config: dict[str, Any]) -> dict[str, Any]:
+    return config.get("merged_csv", {}) or {}
 
 
 def classify_microorganism(value: Any) -> str:
@@ -171,7 +188,7 @@ def git_output(args: list[str]) -> str:
     try:
         completed = subprocess.run(
             ["git", *args],
-            cwd=PROJECT_ROOT,
+            cwd=ROOT_DIR.parent.parent,
             check=True,
             capture_output=True,
             text=True,
@@ -183,9 +200,14 @@ def git_output(args: list[str]) -> str:
 
 def run_metadata(run_label: str) -> dict[str, str]:
     tracked = [
-        "bacthecom/preprocess_pipeline.py",
-        "bacthecom/config/preprocess_bacthecom.yml",
-        "bacthecom/config/preprocess_report.yml",
+        "bacthecom/preprocess/preprocess_pipeline.py",
+        "bacthecom/preprocess/preprocess_merged_csv.py",
+        "bacthecom/preprocess/merging_cohort.py",
+        "bacthecom/preprocess/preprocess_report.py",
+        "bacthecom/preprocess/build_summary_excel_file.py",
+        "bacthecom/preprocess/config/merging_cohort.yml",
+        "bacthecom/preprocess/config/preprocess_bacthecom.yml",
+        "bacthecom/preprocess/config/preprocess_bacthecom_report.yml",
     ]
     dirty = git_output(["status", "--porcelain", "--", *tracked])
     return {
@@ -194,9 +216,9 @@ def run_metadata(run_label: str) -> dict[str, str]:
         "config_path": "",
         "git_head_commit": git_output(["rev-parse", "HEAD"]),
         "preprocess_script_commit": git_output(
-            ["log", "-1", "--format=%H", "--", "bacthecom/preprocess_pipeline.py"]
+            ["log", "-1", "--format=%H", "--", "bacthecom/preprocess/preprocess_pipeline.py"]
         ),
-        "preprocess_script_blob": git_output(["hash-object", "bacthecom/preprocess_pipeline.py"]),
+        "preprocess_script_blob": git_output(["hash-object", "bacthecom/preprocess/preprocess_pipeline.py"]),
         "preprocess_code_dirty": "yes" if dirty else "no",
         "run_label": run_label,
     }
@@ -222,27 +244,20 @@ def default_config() -> dict[str, Any]:
             "base_admission_keys": BASE_ADMISSION_KEYS,
             "episode_keys": ADMISSION_KEYS,
             "hemoculture_pre_admission_buffer_days": HEMOCULTURE_PRE_ADMISSION_BUFFER_DAYS,
-            "prediction_time": "fecha_hemocultivo",
-            "date_granularity": "day",
         },
         "targets": {
-            "mortality_any": {
-                "column": "mortalidad_any",
-                "date_column": "fecha_mortalidad",
-            },
             "early_mortality": {
-                "windows_days": [14, 30],
+                "windows_days": [7, 14, 30],
                 # Benchmark early mortality is computed from admission date.
                 # Hemoculture-based early mortality columns are intentionally not created.
-                "reference_dates": ["fecha_ingreso"],
-                "default_reference_date": "fecha_ingreso",
                 "columns": {
-                    "admission_14": "mortalidad_14_dias",
+                "admission_7": "mortalidad_7_dias",
+                "admission_14": "mortalidad_14_dias",
                     "admission_30": "mortalidad_30_dias",
                 },
             },
             "required_final_targets": [
-                "mortalidad_any",
+                "mortalidad_7_dias",
                 "mortalidad_14_dias",
                 "mortalidad_30_dias",
             ],
@@ -253,15 +268,11 @@ def default_config() -> dict[str, Any]:
                 "log1p_columns": [],
                 "skip_log1p_columns": [],
                 "negative_values_to_nan": True,
-                "default_for_unlisted": "raw",
             },
             "vital_signs": {
                 "oxygen_saturation_scale": "auto",
                 "oxygen_saturation_threshold_fraction": 0.90,
                 "oxygen_saturation_threshold_percent": 90,
-            },
-            "text_columns": {
-                "drop_list_like_text_features": True,
             },
         },
         "filtering": {
@@ -269,12 +280,8 @@ def default_config() -> dict[str, Any]:
                 "record_id",
                 "fecha_ingreso",
                 "fecha_hemocultivo",
-                "mortalidad_any",
                 "mortalidad_14_dias",
                 "mortalidad_30_dias",
-                "mortalidad_sqlite",
-                "mortalidad_30_dias_sqlite",
-                "mortalidad_30_dias_sqlite_mismatch",
             ],
             "drop_columns": [
                 "index",
@@ -290,6 +297,10 @@ def default_config() -> dict[str, Any]:
                 "laboratorio_n_rows",
                 "fecha_alta",
                 "fecha_mortalidad",
+                "mortalidad_any",
+                "mortalidad_sqlite",
+                "foco_fiebre_sin_foco",
+                "prev_hospit_30d",
                 "dias_hemocultivo_mortalidad",
                 "duracion_UCI",
                 "dias_hemocultivo_ingresoUCI",
@@ -328,7 +339,6 @@ def default_config() -> dict[str, Any]:
         },
         "validation": {
             "require_unique_episode_keys": True,
-            "require_unique_admission_keys": True,
             "validate_binary_targets": True,
             "log_target_prevalence": True,
         },
@@ -364,10 +374,6 @@ def config_drop_columns(config: dict[str, Any], columns: list[str]) -> list[str]
         matches = sorted(fnmatch.filter(columns, pattern))
         selected.extend(column for column in matches if column not in always_keep)
 
-    if filtering.get("drop_list_like_text_features", True):
-        # Backward-compatible alias if someone places this under filtering.
-        pass
-
     return list(dict.fromkeys(selected))
 
 
@@ -385,7 +391,7 @@ def append_target_validation_checks(log: TableLog, df: pd.DataFrame, config: dic
     log_prevalence = config.get("validation", {}).get("log_target_prevalence", True)
 
     for target in required_targets:
-        if validate_binary:
+        if validate_binary and target.startswith("mortalidad"):
             validate_binary_target_column(df, target)
         if target in df.columns and log_prevalence:
             positive = pd.to_numeric(df[target], errors="coerce")
@@ -395,18 +401,15 @@ def append_target_validation_checks(log: TableLog, df: pd.DataFrame, config: dic
 
 
 def create_mortality_targets(df: pd.DataFrame, config: dict[str, Any]) -> pd.DataFrame:
-    result = df.drop(columns=df.filter(regex=r"^mortalidad_(?:(?:14|30)_)?dias_desde_.+$").columns).copy()
+    result = df.drop(columns=df.filter(regex=r"^mortalidad_(?:(?:7|14|30)_)?dias_desde_.+$").columns).copy()
 
     if "fecha_mortalidad" in result.columns:
         result["fecha_mortalidad"] = pd.to_datetime(result["fecha_mortalidad"], errors="coerce")
 
-    # Preserve SQLite-provided targets before recomputing benchmark targets.
-    # These audit columns allow direct checks without letting the SQLite values
-    # drive the final labels.
+    # Preserve the all-cause SQLite flag for records without a death date.
     if "mortalidad" in result.columns and "mortalidad_sqlite" not in result.columns:
         result["mortalidad_sqlite"] = pd.to_numeric(result["mortalidad"], errors="coerce")
-    if "mortalidad_30_dias" in result.columns and "mortalidad_30_dias_sqlite" not in result.columns:
-        result["mortalidad_30_dias_sqlite"] = pd.to_numeric(result["mortalidad_30_dias"], errors="coerce")
+    result = result.drop(columns=["mortalidad_30_dias_sqlite", "mortalidad_30_dias_sqlite_mismatch"], errors="ignore")
 
     # Prefer the explicit death date for benchmark target creation. If the death
     # date is unavailable, fall back only for all-cause mortality from SQLite.
@@ -424,7 +427,7 @@ def create_mortality_targets(df: pd.DataFrame, config: dict[str, Any]) -> pd.Dat
         return result
 
     target_config = config.get("targets", {}).get("early_mortality", {})
-    windows = target_config.get("windows_days", [14, 30])
+    windows = target_config.get("windows_days", [7, 14, 30])
     columns = target_config.get("columns", {})
 
     def in_window(reference_col: str, days: int) -> pd.Series:
@@ -441,19 +444,30 @@ def create_mortality_targets(df: pd.DataFrame, config: dict[str, Any]) -> pd.Dat
 
     # Benchmark labels: recompute from admission date and overwrite any same-name
     # SQLite columns. Only admission-referenced early mortality is generated.
+    if 7 in windows:
+        result[columns.get("admission_7", "mortalidad_7_dias")] = in_window("fecha_ingreso", 7)
     if 14 in windows:
         result[columns.get("admission_14", "mortalidad_14_dias")] = in_window("fecha_ingreso", 14)
     if 30 in windows:
         result[columns.get("admission_30", "mortalidad_30_dias")] = in_window("fecha_ingreso", 30)
 
-    if {"mortalidad_30_dias", "mortalidad_30_dias_sqlite"}.issubset(result.columns):
-        computed = pd.to_numeric(result["mortalidad_30_dias"], errors="coerce")
-        sqlite = pd.to_numeric(result["mortalidad_30_dias_sqlite"], errors="coerce")
-        result["mortalidad_30_dias_sqlite_mismatch"] = (
-            sqlite.notna() & computed.notna() & sqlite.ne(computed)
-        ).astype(int)
-
     return result
+
+
+def create_hospitalization_duration_flags(df: pd.DataFrame) -> pd.DataFrame:
+    """Create cumulative prolonged-stay indicators from the supplied duration."""
+    result = df.copy()
+    if "duracion_hospitalizacion" not in result.columns:
+        return result
+    duration = pd.to_numeric(result["duracion_hospitalizacion"], errors="coerce")
+    for days, name in (
+        (7, "estancia_prolongada_7d"),
+        (14, "estancia_prolongada_14d"),
+        (30, "estancia_prolongada_30d"),
+    ):
+        result[name] = duration.ge(days).where(duration.notna(), pd.NA).astype("Int64")
+    return result
+
 
 
 def choose_lab_transform_columns(lab_columns: list[str], config: dict[str, Any]) -> tuple[set[str], set[str]]:
@@ -575,6 +589,179 @@ def load_tables(db_path: Path) -> dict[str, pd.DataFrame]:
         return {name: pd.read_sql_query(f'SELECT * FROM "{name}"', conn) for name in table_names}
 
 
+def restore_huvh_charlson_from_workbook(
+    tables: dict[str, pd.DataFrame], config: dict[str, Any]
+) -> dict[str, Any]:
+    """Restore HUVH Charlson values missing from the v4 SQLite export.
+
+    SQLite and the workbook use different patient identifiers, so this joins at
+    episode level. Conflicting workbook values are left missing rather than
+    guessed.
+    """
+    options = config.get("excel_fallbacks", {}).get("huvh_charlson", {})
+    if not options.get("enabled", False):
+        return {"enabled": False, "matched_rows": 0, "ambiguous_rows": 0}
+    source_path = Path(str(options["source_file"]))
+    if not source_path.exists():
+        raise FileNotFoundError(f"HUVH Charlson source workbook not found: {source_path}")
+    admission = tables.get("episodio_ingreso")
+    symptoms = tables.get("signos_sintomas")
+    if admission is None or symptoms is None or "indice_de_charlson" not in symptoms.columns:
+        return {"enabled": True, "matched_rows": 0, "ambiguous_rows": 0,
+                "status": "required_table_or_column_missing"}
+
+    source = pd.read_excel(
+        source_path, sheet_name=options.get("sheet", "Hoja1"),
+        usecols=["fecha_ingreso", "fecha_hemocultivo", "fecha_alta", "indice_de_charlson"],
+        engine="openpyxl",
+    )
+    date_columns = ["fecha_ingreso", "fecha_hemocultivo", "fecha_alta"]
+    for column in date_columns:
+        source[column] = pd.to_datetime(source[column], errors="coerce").dt.normalize()
+    source["indice_de_charlson"] = pd.to_numeric(source["indice_de_charlson"], errors="coerce")
+    source = source.dropna(subset=date_columns)
+    grouped = source.groupby(date_columns, dropna=False)["indice_de_charlson"]
+    value_counts = grouped.nunique(dropna=True)
+    ambiguous_keys = value_counts[value_counts > 1].index
+    lookup = grouped.first()
+    if len(ambiguous_keys):
+        lookup = lookup.drop(index=pd.MultiIndex.from_tuples(ambiguous_keys, names=date_columns), errors="ignore")
+
+    admission_dates = admission[["record_id", *date_columns]].copy()
+    for column in date_columns:
+        admission_dates[column] = pd.to_datetime(admission_dates[column], errors="coerce").dt.normalize()
+    admission_dates = admission_dates.drop_duplicates(["record_id", "fecha_ingreso", "fecha_hemocultivo"])
+    target = symptoms.copy()
+    for column in ["fecha_ingreso", "fecha_hemocultivo"]:
+        target[column] = pd.to_datetime(target[column], errors="coerce").dt.normalize()
+    target = target.merge(
+        admission_dates, on=["record_id", "fecha_ingreso", "fecha_hemocultivo"],
+        how="left", validate="many_to_one", suffixes=("", "_admission"),
+    )
+    target["__charlson_source"] = pd.MultiIndex.from_frame(target[date_columns]).map(lookup)
+    huvh = target["centro"].astype("string").str.strip().str.casefold().eq("huvh")
+    fill = huvh & target["indice_de_charlson"].isna() & target["__charlson_source"].notna()
+    target.loc[fill, "indice_de_charlson"] = target.loc[fill, "__charlson_source"]
+    tables["signos_sintomas"] = target.drop(columns=["fecha_alta", "__charlson_source"])
+    return {
+        "enabled": True,
+        "source_file": str(source_path),
+        "source_rows": int(len(source)),
+        "matched_rows": int(fill.sum()),
+        "ambiguous_episode_keys": int(len(ambiguous_keys)),
+        "ambiguous_rows": int((huvh & target["indice_de_charlson"].isna()).sum()),
+    }
+
+
+def filter_tables_by_hospital_selection(
+    tables: dict[str, pd.DataFrame], hospital: str
+) -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
+    """Keep one hospital from an integrated SQLite database.
+
+    ``episodio_ingreso`` is the source of truth for the hospital label.  Other
+    tables are restricted by its record ids so that tables without a ``centro``
+    column remain aligned with the selected hospital.
+    """
+    requested = str(hospital).strip().casefold()
+    source = tables.get("episodio_ingreso")
+    if source is None:
+        raise ValueError("SQLite hospital selection requires episodio_ingreso")
+    hospital_column = next(
+        (candidate for candidate in ("centro", "hospital", "hospital_cohort") if candidate in source.columns),
+        None,
+    )
+    if hospital_column is None:
+        raise ValueError("SQLite hospital selection requires a hospital column in episodio_ingreso")
+
+    # Launcher scopes use short labels while the integrated SQLite database
+    # stores the full centre names.
+    aliases = {
+        "vr": {"vr", "huvr"},
+        "rs": {"rs", "hurs"},
+        "ryc": {"ryc", "huryc"},
+        "vh": {"vh", "huvh"},
+        "sc": {"sc", "husc"},
+    }
+    wanted_values = aliases.get(requested, {requested})
+    source_values = source[hospital_column].astype("string").str.strip().str.casefold()
+    selected_source = source.loc[source_values.isin(wanted_values)].copy()
+    if selected_source.empty:
+        available = sorted(source_values.dropna().unique().tolist())
+        raise ValueError(
+            f"Hospital scope {hospital!r} matched no rows in {hospital_column}; "
+            f"available values: {available}"
+        )
+
+    record_ids = set(selected_source["record_id"].dropna().astype(str)) if "record_id" in selected_source else set()
+    filtered: dict[str, pd.DataFrame] = {}
+    rows_by_table: dict[str, int] = {}
+    for name, frame in tables.items():
+        rows_by_table[name] = int(len(frame))
+        if name == "episodio_ingreso":
+            filtered[name] = selected_source
+            continue
+        if "record_id" in frame.columns and record_ids:
+            mask = frame["record_id"].astype("string").isin(record_ids)
+            if hospital_column in frame.columns:
+                values = frame[hospital_column].astype("string").str.strip().str.casefold()
+                mask &= values.isin(wanted_values)
+            filtered[name] = frame.loc[mask].copy()
+        elif hospital_column in frame.columns:
+            values = frame[hospital_column].astype("string").str.strip().str.casefold()
+            filtered[name] = frame.loc[values.isin(wanted_values)].copy()
+        else:
+            filtered[name] = frame
+
+    return filtered, {
+        "requested_scope": requested,
+        "hospital_column": hospital_column,
+        "matched_values": sorted(wanted_values),
+        "selected_admission_rows": int(len(selected_source)),
+        "source_rows_by_table": rows_by_table,
+        "policy": "Integrated SQLite hospital scope selected from episodio_ingreso and propagated by record_id to all related tables.",
+    }
+
+
+def filter_tables_by_hospital(
+    tables: dict[str, pd.DataFrame], config: dict[str, Any]
+) -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
+    """Apply configured hospital exclusions before any table processing."""
+    options = config.get("hospital_filter", {}) or {}
+    excluded_values = {
+        str(value).strip().casefold()
+        for value in options.get("exclude", [])
+        if str(value).strip()
+    }
+    if not options.get("enabled", False) or not excluded_values:
+        return tables, {
+            "enabled": bool(options.get("enabled", False)),
+            "excluded_values": sorted(excluded_values),
+            "excluded_rows_by_table": {},
+            "policy": "No hospital-level exclusion was applied.",
+        }
+
+    filtered = {}
+    excluded_rows = {}
+    source_rows = {}
+    for name, frame in tables.items():
+        column = next((candidate for candidate in ("centro", "hospital", "hospital_cohort") if candidate in frame.columns), None)
+        source_rows[name] = int(len(frame))
+        if column is None:
+            filtered[name] = frame
+            continue
+        values = frame[column].astype("string").str.strip().str.casefold()
+        mask = values.isin(excluded_values)
+        excluded_rows[name] = int(mask.sum())
+        filtered[name] = frame.loc[~mask].copy()
+    return filtered, {
+        "enabled": True,
+        "excluded_values": sorted(excluded_values),
+        "excluded_rows_by_table": excluded_rows,
+        "source_rows_by_table": source_rows,
+        "policy": "Configured hospital values were excluded from every loaded table containing centro/hospital before feature preprocessing.",
+    }
+
+
 def clean_missing_values(df: pd.DataFrame) -> pd.DataFrame:
     result = df.copy()
     text_columns = result.select_dtypes(include=["object"]).columns
@@ -605,12 +792,6 @@ def sorted_unique_list(values: pd.Series) -> list[str]:
 def list_literal(values: Iterable[str]) -> str:
     return repr(sorted({str(value) for value in values if str(value).strip()}))
 
-
-def dominant_label(values: pd.Series, negative: str = "NEGATIVE") -> str:
-    labels = [str(value) for value in values.dropna() if str(value).strip()]
-    if not labels:
-        return negative
-    return Counter(labels).most_common(1)[0][0]
 
 
 def duplicate_key_groups(df: pd.DataFrame, keys: list[str]) -> int:
@@ -655,10 +836,6 @@ def keep_first_hemoculture_with_buffer(
     eligible = work["fecha_hemocultivo"] >= lower_bound
     rows_before_buffer = int((~eligible).sum())
     work = work.loc[eligible].copy()
-
-    work["days_hemoculture_from_admission"] = (
-        work["fecha_hemocultivo"] - work["fecha_ingreso"]
-    ).dt.days
 
     # Stable deterministic choice: earliest hemoculture; ties resolved by original row order.
     work["__original_order"] = np.arange(len(work))
@@ -750,14 +927,32 @@ def preprocess_episodio_ingreso(
         buffer_days=buffer_days,
     )
 
-    # Explicit target creation for staged mortality modelling.
+    if {"fecha_ingreso", "fecha_alta"}.issubset(df.columns):
+        df["duracion_hospitalizacion"] = (
+            df["fecha_alta"] - df["fecha_ingreso"]
+        ).dt.days
+
+    # Create independent mortality-window targets for benchmark jobs.
     # Non-negative windows avoid labelling impossible deaths before the reference date as positives.
     df = create_mortality_targets(df, config)
+    df = create_hospitalization_duration_flags(df)
 
     if "en_uci_antes_del_hemocultivo" in df.columns:
         df["en_uci_antes_del_hemocultivo"] = df["en_uci_antes_del_hemocultivo"].fillna(0)
-    if "IRAs_nosocomial" in df.columns:
-        df["IRAs_nosocomial"] = df["IRAs_nosocomial"].map({"No": 0, "Si": 1, "NO": 0, "SI": 1, "no": 0, "si": 1})
+    # Keep the SQLite/source spelling for this predictor. Values may be
+    # numeric (0/1) or text (Si/No).
+    ira_source = next(
+        (column for column in ("IRAs_nosocomial", "IRAs_nosomial", "iras_nosocomial", "iras_nosomial")
+         if column in df.columns),
+        None,
+    )
+    if ira_source is not None:
+        ira = df[ira_source].astype("string").str.strip().str.casefold()
+        df["IRAs_nosocomial"] = pd.to_numeric(
+            ira.replace({"si": "1", "sí": "1", "yes": "1", "true": "1",
+                         "no": "0", "false": "0"}),
+            errors="coerce",
+        ).where(lambda values: values.isin([0, 1]))
 
     # Keep infection focus as model-ready dummy variables. The raw text column is
     # renamed to foco, one-hot encoded after aggregation, and then dropped.
@@ -769,11 +964,13 @@ def preprocess_episodio_ingreso(
         "foco_controlado",
         "mortalidad",
         "mortalidad_any",
+        "mortalidad_7_dias",
         "mortalidad_30_dias",
         "mortalidad_14_dias",
         "mortalidad_sqlite",
-        "mortalidad_30_dias_sqlite",
-        "mortalidad_30_dias_sqlite_mismatch",
+        "estancia_prolongada_7d",
+        "estancia_prolongada_14d",
+        "estancia_prolongada_30d",
         "uci_por_el_episodio",
         "en_uci_antes_del_hemocultivo",
         "mujer_gestante",
@@ -782,10 +979,10 @@ def preprocess_episodio_ingreso(
     ]
     numeric_columns = [
         "dias_hemocultivo_mortalidad",
+        "duracion_hospitalizacion",
         "duracion_UCI",
         "dias_hemocultivo_ingresoUCI",
         "dias_hemocultivo_salidaUCI",
-        "days_hemoculture_from_admission",
     ]
     categorical_columns = [
         "fecha_alta",
@@ -818,7 +1015,7 @@ def preprocess_episodio_ingreso(
         how=(
             "deduplicate admissions using priority_days as in original notebook; select earliest "
             f"fecha_hemocultivo per record_id + fecha_ingreso using >= fecha_ingreso - {buffer_days} days buffer; "
-            "preserve SQLite mortality values for audit, recompute benchmark mortalidad_14_dias and mortalidad_30_dias from admission date, and recode IRAs_nosocomial"
+            "preserve SQLite mortality values for audit, recompute benchmark mortalidad_7_dias, mortalidad_14_dias, and mortalidad_30_dias from admission date, and recode IRAs_nosocomial from 0/1 or Si/No"
         ),
     )
     add_change(
@@ -843,7 +1040,7 @@ def preprocess_episodio_ingreso(
 def preprocess_comorbilidad(tables: dict[str, pd.DataFrame], metadata: dict[str, str]) -> PreprocessResult:
     """Process comorbidity table using the original notebook recodes.
 
-    Adds has_cancer and num_comorbilidades, fills hepatopathy indicators with 0,
+    Adds num_comorbilidades, fills hepatopathy indicators with 0,
     and drops free-text/detail variables not used for modelling.
     """
     source = clean_missing_values(tables["comorbilidad"])
@@ -860,28 +1057,18 @@ def preprocess_comorbilidad(tables: dict[str, pd.DataFrame], metadata: dict[str,
         "puntaje_child_pugh",
     ]
 
-    for col in ["hepatopatia_ligera", "hepatopatia_moderada_o_grave"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+    from preprocess_merged_csv import HEPATOPATHY_SOURCE_COLUMNS, hepatopathy_features
+    for column, values in hepatopathy_features(df).items():
+        df[column] = values
 
-    cancer_cols = [
-        "neoplasia_tratamiento_activo",
-        "neoplasia_solida_metastasica",
-        "neoplasia_solida_no_metastasica",
-    ]
-    for col in cancer_cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
-    available_cancer_cols = [c for c in cancer_cols if c in df.columns]
-    if available_cancer_cols:
-        df["has_cancer"] = (df[available_cancer_cols].sum(axis=1) > 0).astype(int)
+    df = df.drop(columns=["has_cancer", "cancer_yes_no"], errors="ignore")
 
     df = df.drop(columns=[c for c in dropped_detail_columns if c in df.columns], errors="ignore")
 
     binary_cols = [
         c for c in df.columns
         if c not in ADMISSION_KEYS and c not in {"fecha_hemocultivo"}
-        and c not in {"has_cancer"}
+        and c != "hepatopatia_yes_no"
         and not c.startswith("fecha_")
     ]
     for col in binary_cols:
@@ -909,9 +1096,9 @@ def preprocess_comorbilidad(tables: dict[str, pd.DataFrame], metadata: dict[str,
     add_change(
         log,
         "created_variables",
-        source=cancer_cols,
-        target=["has_cancer", "num_comorbilidades"],
-        how="create has_cancer and count total comorbidities as in original notebook",
+        source=list(HEPATOPATHY_SOURCE_COLUMNS),
+        target=["hepatopatia_yes_no", "num_comorbilidades"],
+        how="derive hepatopathy indicators and count available comorbidity indicators",
     )
     add_change(
         log,
@@ -975,11 +1162,8 @@ def preprocess_signos_sintomas(tables: dict[str, pd.DataFrame], metadata: dict[s
     if "situacion_funcional_basal" in df.columns:
         df = df.drop(columns=["situacion_funcional_basal"])
     if "somnolencia_estupor_coma" in df.columns:
-        df["somnolencia_estupor_coma"] = np.where(
-            df["somnolencia_estupor_coma"].astype(str).str.lower().eq("normal"),
-            0,
-            np.where(df["somnolencia_estupor_coma"].isna(), np.nan, 1),
-        )
+        from preprocess_merged_csv import consciousness_flag
+        df["somnolencia_estupor_coma"] = consciousness_flag(df["somnolencia_estupor_coma"])
 
     # Vital sign abnormality indicators from original notebook.
     if "temperatura" in df.columns:
@@ -1006,20 +1190,34 @@ def preprocess_signos_sintomas(tables: dict[str, pd.DataFrame], metadata: dict[s
     if "frec_cardiaca" in df.columns:
         df["frec_cardiaca"] = pd.to_numeric(df["frec_cardiaca"], errors="coerce")
         df["taquicardia"] = np.where(df["frec_cardiaca"].isna(), np.nan, np.where(df["frec_cardiaca"] > 90, 1, 0))
-    if "saturacion_pO2" in df.columns:
-        df["saturacion_pO2"] = pd.to_numeric(df["saturacion_pO2"], errors="coerce")
-        spo2_threshold = oxygen_saturation_threshold(df["saturacion_pO2"], config)
+    # Normalize the source spelling variants to the single modelling column
+    # used by the BactHeCom configuration. If more than one spelling exists,
+    # retain the first non-missing value row by row.
+    saturation_aliases = [
+        column for column in ("saturacion_po2", "saturacion_pO2", "saturacion_o2", "saturacion_O2")
+        if column in df.columns
+    ]
+    if saturation_aliases:
+        df["saturacion_po2"] = (
+            df[saturation_aliases]
+            .apply(pd.to_numeric, errors="coerce")
+            .bfill(axis=1)
+            .iloc[:, 0]
+        )
+        duplicate_saturation_columns = [
+            column for column in saturation_aliases if column != "saturacion_po2"
+        ]
+        df = df.drop(columns=duplicate_saturation_columns, errors="ignore")
+        spo2_threshold = oxygen_saturation_threshold(df["saturacion_po2"], config)
         df["hipoxemia"] = np.where(
-            df["saturacion_pO2"].isna(),
+            df["saturacion_po2"].isna(),
             np.nan,
-            np.where(df["saturacion_pO2"] < spo2_threshold, 1, 0),
+            np.where(df["saturacion_po2"] < spo2_threshold, 1, 0),
         )
 
-    drop_raw_vitals = [
-        "barthel_inf_90", "temperatura", "tension_arterial_sist", "tension_arterial_diast",
-        "frec_cardiaca", "saturacion_pO2", "frecuencia_respiratoria", "duracion_sintoma",
-    ]
-    df = df.drop(columns=[c for c in drop_raw_vitals if c in df.columns], errors="ignore")
+    # Keep raw vital signs in the SQLite-derived output for schema parity with
+    # the Excel-derived table. Their derived abnormality flags are retained as
+    # additional variables; filtering/model policy decides downstream usage.
 
     agg: dict[str, Any] = {}
     for col in df.columns:
@@ -1043,9 +1241,9 @@ def preprocess_signos_sintomas(tables: dict[str, pd.DataFrame], metadata: dict[s
     add_change(
         log,
         "dropped_variables",
-        source=drop_raw_vitals + ["situacion_funcional_basal"],
+        source=["situacion_funcional_basal"],
         target=result.columns.tolist(),
-        how="drop raw vital signs after deriving clinical abnormality flags",
+        how="drop functional-baseline text after deriving clinical abnormality flags; retain raw vital signs for schema parity",
     )
     return validate_result(PreprocessResult(df=result, log=log))
 
@@ -1059,10 +1257,40 @@ def preprocess_laboratorio(tables: dict[str, pd.DataFrame], metadata: dict[str, 
     lab_columns = [
         column
         for column in df.columns
-        if column not in {"record_id", "fecha_ingreso", "fecha_hemocultivo"}
+        if column not in {"record_id", "centro", "fecha_ingreso", "fecha_hemocultivo"}
     ]
     for column in lab_columns:
         df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    # HUVH reports the CBC in cells/uL and CRP on a scale ten times larger than
+    # the common BactHeCom convention.  HURyC values are now corrected in the
+    # v4 SQLite source, so only the outstanding HUVH CRP correction remains.
+    corrections = []
+    for rule in merged_csv_options(config).get("laboratory_corrections", []) or []:
+        hospital = str(rule.get("hospital", "")).strip().casefold()
+        column = rule.get("column")
+        operation = rule.get("operation")
+        if hospital not in {"vh", "huvh"} or column not in df.columns:
+            continue
+        if operation != "multiply":
+            raise ValueError(f"Unsupported SQLite laboratory correction operation: {operation}")
+        factor = float(rule["value"])
+        hospital_mask = df["centro"].astype("string").str.strip().str.casefold().isin(["vh", "huvh"])
+        changed = hospital_mask & df[column].notna()
+        before = df.loc[changed, column].copy()
+        df.loc[changed, column] = df.loc[changed, column] * factor
+        corrections.append({
+            "hospital": hospital,
+            "column": column,
+            "operation": operation,
+            "value": factor,
+            "changed_rows": int(changed.sum()),
+            "before_min": float(before.min()) if not before.empty else None,
+            "before_max": float(before.max()) if not before.empty else None,
+            "after_min": float(df.loc[changed, column].min()) if changed.any() else None,
+            "after_max": float(df.loc[changed, column].max()) if changed.any() else None,
+            "reason": rule.get("reason"),
+        })
 
     # Laboratory transformations are now config-driven.
     # By default, raw values are preserved for tree-based models; selected skewed
@@ -1083,6 +1311,10 @@ def preprocess_laboratorio(tables: dict[str, pd.DataFrame], metadata: dict[str, 
     )
     log = finalize_log(table_name="laboratorio", input_df=source, output_df=result, merge_keys=ADMISSION_KEYS)
     attach_metadata(log, metadata)
+    log.metadata["hospital_specific_laboratory_corrections"] = {
+        "rules": corrections,
+        "policy": "Only the outstanding HUVH CRP correction is applied (multiply by 10) before aggregation and numeric export; v4 SQLite laboratory values are otherwise used as supplied.",
+    }
     add_change(
         log,
         "transformed_variables",
@@ -1102,7 +1334,6 @@ def preprocess_episodio_uci(tables: dict[str, pd.DataFrame], metadata: dict[str,
     grouped = df.groupby(ADMISSION_KEYS, as_index=False, dropna=False)
     result = grouped.agg(
         fecha_ingreso_UCI=("fecha_ingreso_UCI", "min"),
-        episodio_uci_n_rows=("record_id", "size"),
     )
     result["has_uci_record"] = 1
     log = finalize_log(table_name="episodio_uci", input_df=source, output_df=result, merge_keys=ADMISSION_KEYS)
@@ -1111,7 +1342,7 @@ def preprocess_episodio_uci(tables: dict[str, pd.DataFrame], metadata: dict[str,
         log,
         "created_variables",
         source=["fecha_ingreso_UCI"],
-        target=["fecha_ingreso_UCI", "episodio_uci_n_rows", "has_uci_record"],
+        target=["fecha_ingreso_UCI", "has_uci_record"],
         how="collapse ICU rows to admission level and flag admissions with ICU records",
     )
     return validate_result(PreprocessResult(df=result, log=log))
@@ -1152,6 +1383,23 @@ def preprocess_episodio_infeccion(
     selected_keys = current[ADMISSION_KEYS].drop_duplicates()
     current_rows = blood.merge(selected_keys, on=ADMISSION_KEYS, how="inner")
 
+    # Resolve the complete organism set per current hemoculture before creating
+    # categorical/presence features. Without this step, SQLite input could
+    # preserve composite organism labels that the YAML clinical rule is meant
+    # to collapse to its configured label (or to ``polimicrobiano``).
+    episode_organisms = current_rows.groupby(ADMISSION_KEYS, as_index=False, dropna=False).agg(
+        microorganismo_raw=("microorganismo", lambda values: " + ".join(sorted_unique_list(values)))
+    )
+    clinical_resolution, clinical_audit = resolve_polymicrobial_episodes(
+        episode_organisms["microorganismo_raw"],
+        microbiology_options(config),
+    )
+    episode_organisms = pd.concat([episode_organisms, clinical_resolution], axis=1)
+    episode_organisms["microorganismo_group_resolved"] = episode_organisms["microorganismo_recoded"].map(
+        lambda value: "Polimicrobiano" if str(value).casefold() == "polimicrobiano"
+        else classify_microorganism(value)
+    )
+
     grouped = current_rows.groupby(ADMISSION_KEYS, as_index=False, dropna=False)
     result = grouped.agg(
         episode_id=("episode_id", lambda x: ", ".join(map(str, pd.Series(x).dropna().unique()))),
@@ -1163,17 +1411,86 @@ def preprocess_episodio_infeccion(
         microorganismo_recoded=("microorganismo_recoded", lambda x: ", ".join(sorted(set(filter(None, map(str, x.dropna())))))),
         organism_count=("microorganismo", lambda values: len(set(values.dropna()))),
         organism_list=("microorganismo", lambda values: list_literal(sorted_unique_list(values))),
-        dominant_microorganism=("microorganismo", dominant_label),
-        blood_culture_episode_count=("blood_culture", "sum"),
         resistance_mechanism_labels=("resistance_mechanism", lambda values: list_literal(label for label in values if label != "NEGATIVE")),
         fecha_cultivo_min=("fecha_cultivo", "min"),
         fecha_cultivo_max=("fecha_cultivo", "max"),
-        days_first_culture_from_admission=("days_culture_from_admission", "min"),
-        days_last_culture_from_admission=("days_culture_from_admission", "max"),
     )
 
-    result["n_microorganismos"] = result["microorganismo_group"].map(lambda x: len([p for p in str(x).split(", ") if p]))
-    result["n_microorganismos_unique"] = result["microorganismo_group"].map(lambda x: len(set([p for p in str(x).split(", ") if p])))
+    # Replace raw multi-organism episode labels with the adjudicated clinical
+    # representation before deriving microbiology dummy variables.
+    result = result.drop(columns=["microorganismo_recoded", "microorganismo_group"], errors="ignore")
+    result = result.merge(
+        episode_organisms[
+            ADMISSION_KEYS + [
+                "microorganismo_recoded",
+                "microorganismo_clinical_rule_status",
+                "microorganismo_combination_key",
+                "microorganismo_group_resolved",
+            ]
+        ],
+        on=ADMISSION_KEYS,
+        how="left",
+    ).rename(columns={"microorganismo_group_resolved": "microorganismo_group"})
+
+    # Compatibility names used by the Excel-derived modelling table. The
+    # standardized SQLite path keeps the same clinical concepts but previously
+    # exposed only ``microorganismo_*`` helper flags.
+    microbiology_config = microbiology_options(config)
+    organism_patterns = dict(microbiology_config.get("organism_patterns", {}))
+    organism_patterns.update(
+        microbiology_config.get("clinical_polymicrobial_resolution", {}).get(
+            "resolved_organism_patterns", {}
+        )
+    )
+    resolved_text = result["microorganismo_recoded"].map(
+        lambda value: slug(value) if pd.notna(value) else ""
+    )
+    organism_hits = {}
+    for label, pattern in organism_patterns.items():
+        organism_hits[label] = resolved_text.str.contains(pattern, regex=True)
+    legacy_organism_names = {
+        "Ecoli": "Ecoli",
+        "Klebsiella_p": "Klebsiella_p",
+        "Pseudomonas_a": "Pseudomonas_a",
+        "Staphylococcus_a": "Staphylococcus_a",
+        "Acinetobacter_b": "Acinetobacter_b",
+        "Enterobacter": "Enterobacter",
+        "Otras_enterobacterias": "Otras_enterobacterias",
+        "Polimicrobiano": "Polimicrobiano",
+    }
+    matched_any = pd.Series(False, index=result.index)
+    for label, output_label in legacy_organism_names.items():
+        values = organism_hits.get(label, pd.Series(False, index=result.index))
+        result[f"infec_{output_label}"] = values.astype(float)
+        matched_any |= values
+    known_organism = resolved_text.ne("")
+    result["infec_Other"] = (known_organism & ~matched_any).astype(float)
+
+    # Current resistance indicators mirror the Excel microbiology feature
+    # names, using phenotype text and explicit resistance annotations.
+    current_phenotypes = current_rows.groupby(ADMISSION_KEYS, as_index=False, dropna=False).agg(
+        __current_phenotype=("fenotipo_resistencia", lambda values: "; ".join(sorted_unique_list(values)))
+    )
+    result = result.merge(current_phenotypes, on=ADMISSION_KEYS, how="left")
+    resistance_text = (
+        result["__current_phenotype"].fillna("").map(slug)
+        + "_"
+        + result["microorganismo_recoded"].fillna("").map(slug)
+    )
+    phenotype_patterns = microbiology_config.get("phenotype_patterns", {})
+    resistance_hit = {}
+    for label, pattern in phenotype_patterns.items():
+        resistance_hit[label] = resistance_text.str.contains(pattern, regex=True)
+        result[f"resistant_{label}"] = resistance_hit[label].astype(float).where(known_organism)
+    result["multiresistant"] = result.get(
+        "resistant_MDR", pd.Series(0.0, index=result.index)
+    )
+    result["resistant_Other"] = pd.Series(0.0, index=result.index).where(known_organism)
+    result["resistant_any"] = pd.DataFrame(
+        [result[f"resistant_{label}"] for label in phenotype_patterns], index=phenotype_patterns
+    ).T.max(axis=1).where(known_organism)
+    result = result.drop(columns="__current_phenotype", errors="ignore")
+
     dummies = result["microorganismo_group"].str.get_dummies(sep=", ").add_prefix("microorganismo_")
     result = pd.concat([result, dummies], axis=1)
 
@@ -1199,45 +1516,160 @@ def preprocess_episodio_infeccion(
     )
     result = result.merge(resistance_target, on=ADMISSION_KEYS, how="left")
 
-    # Previous episode summaries: previous hemocultures before fecha_ingreso - 2 days.
+    # Previous infection summaries relative to the current selected hemoculture.
+    # Semantics for prev_infec_30d_yes_no / prev_infec_90d_yes_no:
+    #   1   = at least one previous infection falls within the window
+    #   0   = previous infection record(s) exist, but all are older than the window
+    #   NaN = no previous infection record exists for that patient
     prev_records: list[dict[str, Any]] = []
     all_blood = blood.copy()
+
     for _, row in selected_keys.iterrows():
         rid = row["record_id"]
         ingreso = pd.to_datetime(row["fecha_ingreso"])
         hc = pd.to_datetime(row["fecha_hemocultivo"])
-        cutoff = ingreso - pd.Timedelta(days=buffer_days)
-        prev = all_blood.loc[(all_blood["record_id"].eq(rid)) & (all_blood["fecha_cultivo"] < cutoff)].copy()
-        prev = prev.sort_values(["fecha_cultivo", "episode_id"], ascending=[False, True]).head(5)
-        days_since = (hc - prev["fecha_cultivo"]).dt.days if not prev.empty else pd.Series(dtype=float)
-        groups = sorted(set(prev["microorganismo_group"].dropna().astype(str))) if not prev.empty else []
-        species = sorted(set(prev["microorganismo_recoded"].dropna().astype(str))) if not prev.empty else []
-        last_group = prev["microorganismo_group"].dropna().astype(str).iloc[0] if not prev.empty and prev["microorganismo_group"].notna().any() else ""
-        had_res = int(prev["resistance_mechanism"].fillna("NEGATIVE").ne("NEGATIVE").any()) if not prev.empty else 0
+
+        # Any earlier blood-culture infection for the same patient is a previous
+        # infection candidate. The time windows are measured against the current
+        # selected hemoculture date, not against admission date.
+        prev = all_blood.loc[
+            all_blood["record_id"].eq(rid)
+            & all_blood["fecha_cultivo"].notna()
+            & (all_blood["fecha_cultivo"] < hc)
+        ].copy()
+
+        # Stable ordering: most recent previous infection first.
+        prev = prev.sort_values(
+            ["fecha_cultivo", "episode_id"],
+            ascending=[False, True],
+        )
+
+        has_previous_record = not prev.empty
+        has_previous_readmission = bool(
+            has_previous_record
+            and pd.to_datetime(prev["fecha_ingreso"], errors="coerce")
+            .dt.normalize()
+            .ne(ingreso.normalize())
+            .fillna(False)
+            .any()
+        )
+        days_since = (
+            (hc - prev["fecha_cultivo"]).dt.days
+            if has_previous_record
+            else pd.Series(dtype=float)
+        )
+
+        groups = (
+            sorted(set(prev["microorganismo_group"].dropna().astype(str)))
+            if has_previous_record
+            else []
+        )
+        species = (
+            sorted(set(prev["microorganismo_recoded"].dropna().astype(str)))
+            if has_previous_record
+            else []
+        )
+        last_group = (
+            prev["microorganismo_group"].dropna().astype(str).iloc[0]
+            if has_previous_record and prev["microorganismo_group"].notna().any()
+            else ""
+        )
+        had_res = (
+            float(
+                prev["resistance_mechanism"]
+                .fillna("NEGATIVE")
+                .ne("NEGATIVE")
+                .any()
+            )
+            if has_previous_record
+            else np.nan
+        )
+
+        previous_text = " ".join([*species, *prev["resistance_mechanism"].fillna("").astype(str).tolist()])
+        previous_normalized = slug(previous_text)
+        previous_organism_flags = {
+            "Escherichia_coli": bool(re.search(r"(?:escherichia|e)_coli", previous_normalized)),
+            "Klebsiella_p": bool(re.search(r"(?:klebsiella|k)_pneumoniae", previous_normalized)),
+            "Pseudomonas_a": bool(re.search(r"(?:pseudomonas|p)_aeruginosa", previous_normalized)),
+            "Staphylococcus_a": bool(re.search(r"(?:staphylococcus|s)_aureus", previous_normalized)),
+            "Acinetobacter_b": bool(re.search(r"(?:acinetobacter|a)_bauman{1,2}ii", previous_normalized)),
+            "Enterobacter": "enterobacter" in previous_normalized,
+            "Other": bool(previous_normalized) and not any(groups),
+        }
+        phenotype_patterns = microbiology_options(config).get("phenotype_patterns", {})
+        previous_resistance_flags = {
+            label: bool(re.search(pattern, previous_normalized))
+            for label, pattern in phenotype_patterns.items()
+        }
+
         rec = {
             "record_id": rid,
             "fecha_ingreso": ingreso,
             "fecha_hemocultivo": hc,
-            "prev_episode_count": int(prev["fecha_cultivo"].nunique()) if not prev.empty else 0,
-            "n_microorganismos_specie_prev": int(len(species)),
-            "n_microorganismos_group_prev": int(len(groups)),
-            "n_microorganismos_unique_specie_prev": int(len(species)),
-            "n_microorganismos_unique_group_prev": int(len(groups)),
+            "previous_readmission": has_previous_readmission,
+            "prev_episode_count": (
+                int(prev["fecha_cultivo"].nunique())
+                if has_previous_record
+                else np.nan
+            ),
             "had_resistance_prev": had_res,
-            "prev_within_30day": int((days_since <= 30).any()) if not days_since.empty else 0,
-            "prev_within_90day": int((days_since <= 90).any()) if not days_since.empty else 0,
-            "last_microorganismo_group_prev": last_group,
+            "prev_infec_30d_counts": (
+                float(prev.loc[(days_since > 0) & (days_since <= 30), "fecha_cultivo"].nunique())
+                if has_previous_record else np.nan
+            ),
+            "prev_infec_90d_counts": (
+                float(prev.loc[(days_since > 0) & (days_since <= 90), "fecha_cultivo"].nunique())
+                if has_previous_record else np.nan
+            ),
+            "prev_infec_30d_yes_no": (
+                float(((days_since > 0) & (days_since <= 30)).any())
+                if has_previous_record
+                else np.nan
+            ),
+            "prev_infec_90d_yes_no": (
+                float(((days_since > 0) & (days_since <= 90)).any())
+                if has_previous_record
+                else np.nan
+            ),
+            "prev_infec_Escherichia_coli": float(previous_organism_flags["Escherichia_coli"]) if has_previous_record else np.nan,
+            "prev_infec_Klebsiella_p": float(previous_organism_flags["Klebsiella_p"]) if has_previous_record else np.nan,
+            "prev_infec_Pseudomonas_a": float(previous_organism_flags["Pseudomonas_a"]) if has_previous_record else np.nan,
+            "prev_infec_Staphylococcus_a": float(previous_organism_flags["Staphylococcus_a"]) if has_previous_record else np.nan,
+            "prev_infec_Acinetobacter_b": float(previous_organism_flags["Acinetobacter_b"]) if has_previous_record else np.nan,
+            "prev_infec_Enterobacter": float(previous_organism_flags["Enterobacter"]) if has_previous_record else np.nan,
+            "prev_infec_Other": float(previous_organism_flags["Other"]) if has_previous_record else np.nan,
+            "prev_infec_positive_slots": float(prev["fecha_cultivo"].nunique()) if has_previous_record else np.nan,
+            "prev_infec_yes_no": float(has_previous_record) if has_previous_record else np.nan,
+            "prev_resist_BLEE": float(previous_resistance_flags.get("BLEE", False)) if has_previous_record else np.nan,
+            "prev_resist_AMPC": float(previous_resistance_flags.get("AMPC", False)) if has_previous_record else np.nan,
+            "prev_resist_CARB": float(previous_resistance_flags.get("CARB", False)) if has_previous_record else np.nan,
+            "prev_resist_MRSA": float(previous_resistance_flags.get("MRSA", False)) if has_previous_record else np.nan,
+            "prev_resist_MDR": float(previous_resistance_flags.get("MDR", False)) if has_previous_record else np.nan,
+            "prev_resist_yes_no": float(had_res) if has_previous_record else np.nan,
         }
         prev_records.append(rec)
+
     if prev_records:
         prev_df = pd.DataFrame(prev_records)
-        last_dummies = pd.get_dummies(prev_df["last_microorganismo_group_prev"], dtype=int).add_prefix("last_prev_")
-        prev_df = pd.concat([prev_df.drop(columns=["last_microorganismo_group_prev"]), last_dummies], axis=1)
+
         result = result.merge(prev_df, on=ADMISSION_KEYS, how="left")
 
-    prev_cols = [c for c in result.columns if "prev" in c]
-    if prev_cols:
-        result[prev_cols] = result[prev_cols].fillna(0)
+    # A missing previous-history row means no recorded prior event for every
+    # hospital that supplied the previous-history table. RS/HURS did not
+    # submit that table, so its missingness remains informative and is preserved.
+    hospital_values = result.get("centro", pd.Series(pd.NA, index=result.index))
+    non_rs = ~hospital_values.astype("string").str.strip().str.casefold().isin(["rs", "hurs"])
+    no_previous = result.get("prev_episode_count", pd.Series(np.nan, index=result.index)).isna()
+    zero_previous_columns = [
+        column for column in result.columns
+        if (
+            column.startswith(("prev_infec_", "prev_resist_"))
+            or column in {"prev_episode_count", "had_resistance_prev"}
+        )
+    ]
+    zero_previous_mask = non_rs & no_previous
+    if zero_previous_columns:
+        result.loc[zero_previous_mask, zero_previous_columns] = 0.0
     result["has_had_resistance"] = (
         result.get("had_resistance_prev", pd.Series(0, index=result.index)).fillna(0).astype(int).eq(1)
         | result["fenotipo_resistencia"].fillna("NEGATIVE").astype(str).str.strip().ne("NEGATIVE")
@@ -1261,7 +1693,154 @@ def preprocess_episodio_infeccion(
         how="reproduce original notebook microorganism grouping, first blood culture selection, and previous episode summary features",
     )
     log.metadata.update({f"infection_hemoculture_selection_{k}": v for k, v in selection_stats.items()})
+    log.metadata["previous_infection_zero_policy"] = {
+        "rows_zeroed": int(zero_previous_mask.sum()),
+        "columns": zero_previous_columns,
+        "exception": "RS/HURS retains reconstructed SQLite history only when an earlier admission exists; otherwise previous-history fields remain missing.",
+    }
+    log.metadata["clinical_polymicrobial_resolution"] = clinical_audit
     return validate_result(PreprocessResult(df=result, log=log))
+
+
+def preprocess_antibiotics(
+    tables: dict[str, pd.DataFrame],
+    infection_result: PreprocessResult,
+    metadata: dict[str, str],
+    config: dict[str, Any],
+) -> PreprocessResult:
+    """Recreate prior-antibiotic family flags from standardized SQLite rows."""
+    selected = infection_result.df[ADMISSION_KEYS].drop_duplicates().copy()
+    selected["fecha_ingreso"] = pd.to_datetime(selected["fecha_ingreso"], errors="coerce")
+    selected["fecha_hemocultivo"] = pd.to_datetime(selected["fecha_hemocultivo"], errors="coerce")
+    result = selected.copy()
+    settings = merged_csv_options(config)
+    groups = settings.get("antibiotic_family_groups", {})
+    broad_names = list(dict.fromkeys(groups.values())) or ["Otros_no_clasificados"]
+    for name in broad_names:
+        result[f"prev_antib_{name}"] = np.nan
+    result["prev_antib_yes_no"] = np.nan
+    result["prev_antib_num_exposiciones"] = np.nan
+    result["prev_antib_num_familias"] = np.nan
+    result["prev_antib_30d_yes_no"] = np.nan
+
+    source = tables.get("tto_antimicrobiano")
+    infection = tables.get("episodio_infeccion")
+    if source is None or infection is None or source.empty or infection.empty:
+        log = finalize_log(table_name="tto_antimicrobiano", input_df=source if source is not None else result, output_df=result, merge_keys=ADMISSION_KEYS)
+        attach_metadata(log, metadata)
+        return validate_result(PreprocessResult(result, log))
+
+    tx = clean_missing_values(source.copy())
+    inf = clean_missing_values(infection.copy())
+    inf["fecha_ingreso"] = pd.to_datetime(inf["fecha_ingreso"], errors="coerce")
+    inf["fecha_cultivo"] = pd.to_datetime(inf["fecha_cultivo"], errors="coerce")
+
+    # Only hospitals with a submitted previous-treatment table use the
+    # current-episode treatment logic. RS/HURS prior antibiotic fields remain
+    # unavailable because Hoja1 does not contain reliable treatment history.
+    # ``centro`` is intentionally not carried by the infection feature result
+    # itself. Recover it from the admission table for the selected episodes.
+    admission = tables.get("episodio_ingreso")
+    if admission is not None and "centro" in admission.columns:
+        admission_keys = admission[ADMISSION_KEYS + ["centro"]].drop_duplicates().copy()
+        admission_keys["fecha_ingreso"] = pd.to_datetime(admission_keys["fecha_ingreso"], errors="coerce")
+        admission_keys["fecha_hemocultivo"] = pd.to_datetime(admission_keys["fecha_hemocultivo"], errors="coerce")
+        selected_with_hospital = selected.merge(
+            admission_keys,
+            on=ADMISSION_KEYS,
+            how="left",
+        )
+    else:
+        selected_with_hospital = selected.copy()
+        selected_with_hospital["centro"] = pd.NA
+    selected_with_hospital["fecha_ingreso"] = pd.to_datetime(
+        selected_with_hospital["fecha_ingreso"], errors="coerce"
+    )
+    rs_targets = selected_with_hospital.loc[
+        selected_with_hospital["centro"].astype("string").str.strip().str.casefold().isin(["rs", "hurs"])
+    ].copy()
+    other_targets = selected_with_hospital.loc[~selected_with_hospital.index.isin(rs_targets.index)].copy()
+
+    current_links = inf.merge(
+        other_targets[["record_id", "fecha_ingreso", "fecha_hemocultivo"]],
+        on=["record_id", "fecha_ingreso"],
+        how="inner",
+    )
+    current_links = current_links.loc[
+        current_links["fecha_cultivo"].eq(current_links["fecha_hemocultivo"])
+    ]
+    current_links = current_links[["episode_id", *ADMISSION_KEYS]]
+
+    links = current_links.drop_duplicates()
+    if links.empty:
+        log = finalize_log(table_name="tto_antimicrobiano", input_df=source, output_df=result, merge_keys=ADMISSION_KEYS)
+        attach_metadata(log, metadata)
+        return validate_result(PreprocessResult(result, log))
+    tx = tx.merge(links, on="episode_id", how="inner")
+    tx["fecha_inicio"] = pd.to_datetime(tx.get("fecha_inicio"), errors="coerce")
+    tx["fecha_fin"] = pd.to_datetime(tx.get("fecha_fin"), errors="coerce")
+    treatment_groups = {
+        key: group
+        for key, group in tx.groupby(ADMISSION_KEYS, sort=False, dropna=False)
+    }
+
+    aliases = settings.get("antibiotic_aliases", {})
+    atc_names = settings.get("antibiotic_atc_names", {})
+    mapping = {}
+    domain = config.get("domain", {}).get("antimicrobial_groups", [])
+    for entry in domain:
+        if len(entry) < 3:
+            continue
+        source_name, family, english = entry
+        for name in (source_name, english):
+            if name and str(name).lower() != "null":
+                mapping[aliases.get(slug(name), slug(name))] = groups.get(family, family)
+    for key, family in groups.items():
+        mapping[aliases.get(slug(key), slug(key))] = family
+
+    for idx, row in result.iterrows():
+        current = treatment_groups.get(tuple(row[key] for key in ADMISSION_KEYS))
+        if current is not None:
+            current = current.copy()
+        if current is None or current.empty:
+            continue
+        culture_date = row["fecha_hemocultivo"]
+        current["eligible"] = (
+            current["fecha_inicio"].lt(culture_date)
+            | (current["fecha_inicio"].isna() & (current["fecha_fin"].lt(culture_date) | current["fecha_fin"].isna()))
+        )
+        current = current.loc[current["eligible"]]
+        if current.empty:
+            continue
+        families = set()
+        exposures = 0
+        recent = False
+        for _, treatment in current.iterrows():
+            raw_name = str(treatment.get("antimicrobiano") or "")
+            name = aliases.get(slug(raw_name), slug(raw_name))
+            code = str(treatment.get("atc") or "").strip().upper()
+            resolved = atc_names.get(code, name)
+            family = mapping.get(resolved, "Otros_no_clasificados")
+            broad = groups.get(family, family)
+            column = f"prev_antib_{broad}"
+            if column not in result:
+                result[column] = np.nan
+            result.at[idx, column] = 1.0
+            families.add(broad)
+            exposures += 1
+            end_or_start = treatment["fecha_fin"] if pd.notna(treatment["fecha_fin"]) else treatment["fecha_inicio"]
+            if pd.notna(end_or_start) and 0 < (culture_date - end_or_start).days <= 30:
+                recent = True
+        result.at[idx, "prev_antib_yes_no"] = 1.0
+        result.at[idx, "prev_antib_num_exposiciones"] = float(exposures)
+        result.at[idx, "prev_antib_num_familias"] = float(len(families))
+        result.at[idx, "prev_antib_30d_yes_no"] = float(recent)
+
+    log = finalize_log(table_name="tto_antimicrobiano", input_df=source, output_df=result, merge_keys=ADMISSION_KEYS)
+    attach_metadata(log, metadata)
+    add_change(log, "created_variables", source=list(source.columns), target=result.columns.tolist(),
+               how="derive prior antibiotic family exposure, counts and 30-day recency from tto_antimicrobiano before the selected hemoculture")
+    return validate_result(PreprocessResult(result, log))
 
 
 def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str], config: dict[str, Any]) -> PreprocessResult:
@@ -1271,6 +1850,15 @@ def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str]
         if name == "episodio_ingreso":
             continue
         right = normalize_merge_key_dtypes(result.df)
+        merge_keys = ["record_id"] if result.log.merge_keys == ["record_id"] else ADMISSION_KEYS
+        # ``centro`` is a shared source identifier present in several SQLite
+        # tables, but it is not a feature. Keep the admission-table value once
+        # instead of allowing pandas to create centro_x/centro_y collisions.
+        duplicate_source_columns = [
+            column for column in ("centro", "hospital", "hospital_cohort")
+            if column in right.columns and column in base.columns and column not in merge_keys
+        ]
+        right = right.drop(columns=duplicate_source_columns, errors="ignore")
         if result.log.merge_keys == ["record_id"]:
             base = base.merge(right, on="record_id", how="left")
         else:
@@ -1279,6 +1867,126 @@ def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str]
     base["fecha_ingreso"] = pd.to_datetime(base["fecha_ingreso"], errors="coerce")
     if "fecha_nacimiento" in base.columns:
         base["age"] = ((base["fecha_ingreso"] - base["fecha_nacimiento"]).dt.days / 365.25).round(1)
+
+    # Compatibility aliases used by the Excel-derived cohort table.
+    aliases = {
+        "age": "edad",
+        "ALT": "alt",
+        "AST": "ast",
+        "LDH": "ldh",
+        "IRAs_nosomial": "IRAs_nosocomial",
+        "TPH": "tph",
+        "TOS": "trasplante_organo_solido",
+    }
+    for source, target in aliases.items():
+        if source in base.columns and target not in base.columns:
+            base[target] = base[source]
+
+    # For non-RS hospitals, an absent row is a true zero. For RS/HURS, retain
+    # SQLite-derived history only when an earlier admission is available;
+    # without a readmission, the unavailable previous-history table remains NaN.
+    hospital_values = base.get("centro", pd.Series(pd.NA, index=base.index))
+    non_rs = ~hospital_values.astype("string").str.strip().str.casefold().isin(["rs", "hurs"])
+    prior_columns = [
+        column for column in base.columns
+        if column.startswith(("prev_antib_", "prev_infec_", "prev_resist_"))
+    ]
+    if prior_columns:
+        base.loc[non_rs, prior_columns] = base.loc[non_rs, prior_columns].fillna(0.0)
+        # RS/HURS did not provide the prior-treatment table. Even when a
+        # previous readmission can be reconstructed from SQLite, prior
+        # antibiotic fields are not reliably available in Hoja1 and must stay
+        # missing rather than being inferred from treatment rows.
+        hurs_antibiotic_columns = [
+            column for column in prior_columns if column.startswith("prev_antib_")
+        ]
+        if hurs_antibiotic_columns:
+            base.loc[~non_rs, hurs_antibiotic_columns] = np.nan
+        hurs_previous_history_columns = [
+            column for column in prior_columns
+            if column.startswith(("prev_infec_", "prev_resist_"))
+        ]
+        hurs_without_readmission = (
+            ~non_rs
+            & ~base.get("previous_readmission", pd.Series(False, index=base.index)).fillna(False).astype(bool)
+        )
+        if hurs_previous_history_columns:
+            base.loc[hurs_without_readmission, hurs_previous_history_columns] = np.nan
+
+    base = base.drop(columns=["previous_readmission"], errors="ignore")
+
+    # Do not carry forward obsolete microorganism-count or last-organism
+    # features from older SQLite exports.
+    obsolete_history_columns = [
+        column for column in base.columns
+        if column.startswith(("last_prev_", "n_microorganismos", "n_microorgnaimso"))
+    ]
+    base = base.drop(columns=obsolete_history_columns, errors="ignore")
+    if "hipotermia_hipertermia" not in base.columns:
+        temperature_flags = [
+            column for column in ("hipotermia", "hipertermia") if column in base.columns
+        ]
+        if temperature_flags:
+            base["hipotermia_hipertermia"] = base[temperature_flags].max(axis=1)
+    # ``centro`` is the canonical hospital identifier. Do not create a second
+    # ``hospital`` alias in the exported table.
+    if "fecha_inicio_sintoma" in base.columns and "fecha_hemocultivo" in base.columns:
+        symptom_start = pd.to_datetime(base["fecha_inicio_sintoma"], errors="coerce")
+        hemoculture_date = pd.to_datetime(base["fecha_hemocultivo"], errors="coerce")
+        symptom_days = (hemoculture_date - symptom_start).dt.days
+        # Five or more full days of symptoms by the blood-culture date = 1.
+        # Keep the result missing when either date is unavailable.
+        base["prolonged_symptoms"] = symptom_days.ge(5).astype(float).where(
+            symptom_start.notna() & hemoculture_date.notna()
+        )
+    if "hospit_mes_previo" in base.columns and "prev_hospit_30d" not in base.columns:
+        base["prev_hospit_30d"] = pd.to_numeric(base["hospit_mes_previo"], errors="coerce")
+    if "carga_dispositivos" not in base.columns:
+        device_columns = [
+            column for column in [
+                "cateter_venoso", "sonda_urinaria", "sonda_nasogastrica",
+                "derivacion_ventriculoper", "valvula_prot_cardiaca",
+                "portador_otros_disposit",
+            ] if column in base.columns
+        ]
+        if device_columns:
+            base["carga_dispositivos"] = base[device_columns].apply(
+                pd.to_numeric, errors="coerce"
+            ).sum(axis=1, min_count=len(device_columns))
+    focus_aliases = {
+        "foco__urinario": ("urinaria", "urinario", "via_urinaria"),
+        "foco__biliar": ("biliares", "biliar"),
+        "foco__intraabdominal": ("intraabdominal",),
+        "foco__cateter_venoso": ("cateter_vascular", "cateter_venoso"),
+        "foco__pulmonar": ("respiratorio_inferior", "pulmonar"),
+    }
+    for target, tokens in focus_aliases.items():
+        matching = [
+            column for column in base.columns
+            if column.startswith("foco_") and any(token in column.casefold() for token in tokens)
+        ]
+        if matching:
+            base[target] = base[matching].max(axis=1)
+    if "foco_desconocido" not in base.columns and "foco_fiebre_sin_foco" in base.columns:
+        base["foco_desconocido"] = base["foco_fiebre_sin_foco"]
+    if "foco_other" not in base.columns:
+        known_focus = [column for column in focus_aliases if column in base.columns]
+        if known_focus:
+            unknown_focus = base.get("foco_desconocido", pd.Series(0, index=base.index))
+            base["foco_other"] = (
+                base[known_focus].max(axis=1).eq(0)
+                & unknown_focus.fillna(0).eq(0)
+            ).astype(float)
+
+    # Match the Excel-derived admission-area indicators.
+    if "area_hosp" in base.columns:
+        area = base["area_hosp"].map(lambda value: slug(value) if pd.notna(value) else "")
+        for source, output in {
+            "uci": "uci_admission",
+            "general": "general_admission",
+            "urgencias": "urgencias_admission",
+        }.items():
+            base[output] = area.eq(source).astype(float).where(area.ne(""))
 
     # Fill count-like variables created before the selected hemoculture.
     count_defaults = [
@@ -1291,7 +1999,6 @@ def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str]
         if column in base.columns:
             base[column] = base[column].fillna(0)
     for column in [
-        "dominant_microorganism",
         "resistance_mechanism_target",
         "fenotipo_resistencia",
     ]:
@@ -1356,7 +2063,10 @@ def export_dataset_outputs(
     serializable = df.copy()
     # Legacy elapsed-to-death fields are outcomes, never model predictors.
     obsolete = serializable.filter(regex=r"^mortalidad_(?:(?:14|30)_)?dias_desde_.+$").columns.tolist()
-    config_drops = config_drop_columns(config, serializable.columns.tolist()) + obsolete
+    config_drops = (
+        config_drop_columns(config, serializable.columns.tolist())
+        + obsolete
+    )
     serializable = serializable.drop(columns=[c for c in config_drops if c in serializable.columns], errors="ignore")
     append_target_validation_checks(
         TableLog(
@@ -1374,7 +2084,15 @@ def export_dataset_outputs(
         serializable[column] = serializable[column].dt.strftime("%Y-%m-%d")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     serializable.to_csv(output_path, index=False)
-    filtered = serializable.copy()
+    # Clinical-rule columns are audit helpers used to build infec_* features;
+    # keep them in the full export but exclude them from the modelling table.
+    helper_columns = [
+        "microorganismo_clinical_rule_status",
+        "microorganismo_combination_key",
+        "microorganismo_group",
+    ]
+    filtered = serializable.drop(columns=helper_columns, errors="ignore")
+    config_drops.extend(column for column in helper_columns if column in serializable.columns)
     filtered_path = output_path.with_name(f"{output_path.stem}_filtered.csv")
     filtered.to_csv(filtered_path, index=False)
     return filtered, sorted(set(config_drops)), filtered_path
@@ -1441,6 +2159,7 @@ def run_pipeline(
     output_path: Path = DEFAULT_OUTPUT_PATH,
     config_path: Path = DEFAULT_CONFIG_PATH,
     run_label: str = "",
+    hospital: str | None = None,
 ) -> PipelineArtifacts:
     config = load_config(config_path)
     metadata = run_metadata(run_label)
@@ -1450,20 +2169,48 @@ def run_pipeline(
     if input_path.suffix.lower() == ".csv":
         from preprocess_merged_csv import preprocess_csv
 
-        raw, full, filtered, audit = preprocess_csv(input_path, output_path, config, config_path)
+        raw, full, filtered, audit = preprocess_csv(input_path, output_path, config, config_path, hospital=hospital)
+
         logs = []
         for name, source, result in [("merged_dataset", raw, full), ("filtered_dataset", full, filtered)]:
             log = finalize_log(table_name=name, input_df=source, output_df=result, merge_keys=[])
             attach_metadata(log, metadata)
             log.metadata["csv_audit"] = audit
+            for correction in audit.get("hospital_specific_laboratory_corrections", {}).get("rules", []):
+                log.notes.append(
+                    "laboratory_correction: "
+                    f"{correction['hospital']}/{correction['column']} "
+                    f"{correction['operation']} {correction['value']} "
+                    f"changed_rows={correction['changed_rows']}"
+                )
             add_change(log, "transformed_variables", source=source.columns.tolist(), target=result.columns.tolist(),
-                       how="Merged CSV: normalize missing/numeric values, derive mortality targets, encode categories, prior organism/resistance/source summaries, pooled antibiotic history, clinical indicators, and explicit predictor/outcome separation; see audit and schema JSON files")
+                       how="Merged CSV: normalize missing/numeric values, derive mortality targets, encode categories, prior organism/resistance summaries, pooled antibiotic history, clinical indicators, and explicit predictor/outcome separation; previous infection focus is not inferred from specimen; see audit and schema JSON files")
             append_target_validation_checks(log, result, config)
             logs.append(log)
         export_logs(logs, summary_output_path=output_path.with_name(f"{output_path.stem}_log_summary.csv"),
                     detailed_output_path=output_path.with_name(f"{output_path.stem}_log_detailed.json"))
         return PipelineArtifacts(tables={"final": full, "filtered": filtered}, logs=logs)
     tables = load_tables(input_path)
+    metadata["excel_fallbacks"] = {
+        "huvh_charlson": restore_huvh_charlson_from_workbook(tables, config)
+    }
+    hospital_selection_audit = {"requested_scope": "cohort", "policy": "No hospital scope was selected."}
+    if hospital is not None:
+        tables, hospital_selection_audit = filter_tables_by_hospital_selection(tables, hospital)
+    # An explicit hospital scope is already an inclusion filter.  Do not apply
+    # the cohort-level exclusion list afterwards (notably, ``sc`` maps to HUSC
+    # and would otherwise be filtered back out immediately).
+    if hospital is not None:
+        hospital_filter_audit = {
+            "enabled": False,
+            "excluded_values": [],
+            "excluded_rows_by_table": {},
+            "policy": "Cohort hospital exclusions skipped because an explicit hospital scope was selected.",
+        }
+    else:
+        tables, hospital_filter_audit = filter_tables_by_hospital(tables, config)
+    metadata["hospital_filter"] = hospital_filter_audit
+    metadata["hospital_selection"] = hospital_selection_audit
     results: dict[str, PreprocessResult] = {}
     results["episodio_ingreso"] = preprocess_episodio_ingreso(tables, metadata, config)
     results["paciente"] = preprocess_paciente(tables, metadata)
@@ -1493,6 +2240,9 @@ def run_pipeline(
     results["laboratorio"] = preprocess_laboratorio(tables, metadata, config)
     results["episodio_uci"] = preprocess_episodio_uci(tables, metadata)
     results["episodio_infeccion"] = preprocess_episodio_infeccion(tables, metadata, config)
+    results["tto_antimicrobiano"] = preprocess_antibiotics(
+        tables, results["episodio_infeccion"], metadata, config
+    )
     # Do not include antibiogram-derived features or cefalosporin-resistance targets
     # for this mortality model. They are post-culture microbiology outputs and can
     # introduce leakage or answer a different prediction task.
@@ -1539,6 +2289,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-path", type=Path, default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--config-path", type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--run-label", default="")
+    parser.add_argument("--hospital", choices=["vr", "rs", "ryc", "vh", "sc"],
+                        help="Process only this hospital from CSV or integrated SQLite input; default: full cohort")
     return parser.parse_args()
 
 
@@ -1549,6 +2301,7 @@ def main() -> None:
         output_path=args.output_path,
         config_path=args.config_path,
         run_label=args.run_label,
+        hospital=args.hospital,
     )
 
 

@@ -287,10 +287,12 @@ def build_rows(
     detailed_log_path: Path = DETAILED_LOG,
     domain_by_stage: dict[str, str] | None = None,
     feature_domain_map: dict[str, str] | None = None,
+    detailed_logs: list[dict] | None = None,
+    filtered_columns: list[str] | None = None,
 ) -> list[list[str]]:
     full_columns, full_values = read_csv_columns(full_dataset_path)
-    filtered_columns = set(read_header(filtered_dataset_path))
-    log = json.loads(detailed_log_path.read_text(encoding="utf-8"))
+    filtered_columns = set(read_header(filtered_dataset_path) if filtered_columns is None else filtered_columns)
+    log = json.loads(detailed_log_path.read_text(encoding="utf-8")) if detailed_logs is None else detailed_logs
 
     descriptions: dict[str, list[str]] = defaultdict(list)
     variable_types: dict[str, str] = {}
@@ -487,6 +489,8 @@ def build_summary_excel_file(
     output_path: Path = OUTPUT_XLSX,
     domain_by_stage: dict[str, str] | None = None,
     feature_domain_map: dict[str, str] | None = None,
+    detailed_logs: list[dict] | None = None,
+    filtered_columns: list[str] | None = None,
 ) -> tuple[int, int, int]:
     rows = build_rows(
         full_dataset_path=full_dataset_path,
@@ -494,6 +498,8 @@ def build_summary_excel_file(
         detailed_log_path=detailed_log_path,
         domain_by_stage=domain_by_stage,
         feature_domain_map=feature_domain_map,
+        detailed_logs=detailed_logs,
+        filtered_columns=filtered_columns,
     )
     write_xlsx(rows, output_path)
     dropped_col = HEADERS.index("dropped (yes/no)")

@@ -35,11 +35,6 @@ predictive_targets:
     notes: "Derived from resistant antibiogram rows mapped to antimicrobial families."
 
 target_evolution:
-  - domain: "Etiology"
-    target_version: "Dominant organism"
-    target_columns: [dominant_microorganism]
-    count_mode: single
-    notes: "Most frequent microorganism among infection episodes in the admission."
   - domain: "Resistance"
     target_version: "Resistance mechanism"
     target_columns: [resistance_mechanism_target]
@@ -60,10 +55,6 @@ prediction_detail_sections:
   - section: "Sepsis"
     description: "Admission-level sepsis target."
     target_column: sepsis
-  - section: "Dominant organism"
-    description: "Most frequent microorganism in the admission."
-    target_column: dominant_microorganism
-    top_n: 30
   - section: "Resistance mechanism"
     description: "Coarse resistance mechanism target from infection phenotype labels."
     target_column: resistance_mechanism_target

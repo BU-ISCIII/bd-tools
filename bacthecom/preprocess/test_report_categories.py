@@ -9,7 +9,7 @@ matplotlib.use('Agg')
 import pandas as pd
 
 from preprocess_report import (
-    DEFAULT_COLORS, feature_categories, grouped_slide_missingness, load_report_config,
+    DEFAULT_COLORS, feature_categories, feature_type, grouped_slide_missingness, load_report_config,
     write_category_missingness_panels, write_grouped_missingness_chart_png,
     write_missingness_chart_png, write_variable_distribution_chart_png,
     variable_distribution_filtered_vs_unfiltered,
@@ -22,12 +22,12 @@ class ReportCategoryTests(unittest.TestCase):
         self.config = load_report_config(Path(__file__).parent / 'config/preprocess_bacthecom_report.yml')
 
     def test_specific_histories_precede_current_microbiology(self):
-        names = ['infec_prev_Escherichia_coli', 'res_prev_BLEE', 'foco_prev_urinaria',
-                 'resistant_prev_BLEE', 'antib_prev_Penicilinas', 'resistant_otros_BLEE',
+        names = ['prev_infec_Escherichia_coli', 'prev_resist_BLEE', 'prev_infec_num_slots',
+                 'resistant_prev_BLEE', 'prev_antib_Penicilinas', 'resistant_otros_BLEE',
                  'infec_Ecoli', 'foco__urinario', 'taquicardia', 'diabetes', 'mortalidad_any', 'new_unknown']
         groups = feature_categories(names, self.config['feature_categories'], [], {})
         self.assertEqual([groups[n] for n in names[:4]], ['Previous infections'] * 4)
-        self.assertEqual(groups['antib_prev_Penicilinas'], 'Previous antibiotics')
+        self.assertEqual(groups['prev_antib_Penicilinas'], 'Previous antibiotics')
         self.assertEqual(groups['resistant_otros_BLEE'], 'Other cultures')
         self.assertEqual(groups['infec_Ecoli'], 'Current microbiology')
         self.assertEqual(groups['foco__urinario'], 'Focus and severity')
@@ -35,6 +35,36 @@ class ReportCategoryTests(unittest.TestCase):
         self.assertEqual(groups['diabetes'], 'Comorbidities')
         self.assertEqual(groups['mortalidad_any'], 'Outcomes and post-episode information')
         self.assertEqual(groups['new_unknown'], 'Unmapped')
+
+    def test_history_summaries_have_report_categories(self):
+        expected = {
+            'prev_antib_yes_no': 'Previous antibiotics',
+            'prev_antib_num_exposiciones': 'Previous antibiotics',
+            'prev_antib_dias_desde_ultimo': 'Previous antibiotics',
+            'prev_infec_yes_no': 'Previous infections',
+            'prev_infec_num_slots': 'Previous infections',
+            'prev_infec_dias_desde_ultima': 'Previous infections',
+            'prev_hospit_30d': 'Healthcare exposure',
+        }
+        actual = feature_categories(list(expected), self.config['feature_categories'], [], {})
+        self.assertEqual(actual, expected)
+
+    def test_feature_types_use_schema_before_observed_values(self):
+        schema = {
+            'identifier_columns': ['record_id'], 'target_columns': ['mortalidad_any', 'mortalidad_14_dias'],
+            'config': {'merged_csv': {'nonnegative_columns': ['edad'], 'categorical_columns': ['foco']}},
+            'engineered_feature_definitions': {'prev_resist_BLEE': {}},
+        }
+        cases = {
+            'record_id': ([1, 2], 'identifier'), 'fecha_ingreso': (['2026-01-01'], 'datetime'),
+            'edad': ([0, 1], 'continuous'), 'foco': (['urinario'], 'categorical'),
+            'foco__urinario': ([None], 'binary'), 'prev_resist_BLEE': ([None], 'binary'),
+            'prev_infec_num_slots': ([0, 1], 'discrete'), 'mortalidad_any': ([None], 'binary'),
+            'prev_infec_30d_counts': ([None], 'discrete'), 'prev_infec_30d_yes_no': ([None], 'binary'),
+            'mortalidad_14_dias': ([None], 'binary'), 'diabetes': ([0, 1], 'binary'), 'unavailable': ([None], 'unknown'),
+        }
+        for column, (values, expected) in cases.items():
+            self.assertEqual(feature_type(column, pd.Series(values), schema), expected, column)
 
     def test_bands_partition_features_and_plot_exports(self):
         frame = pd.DataFrame({'edad': [1, 2], 'sexo': [0, None], 'diabetes': [None, None]})
@@ -63,6 +93,11 @@ class ReportCategoryTests(unittest.TestCase):
             rows = build_rows(full_dataset_path=root/'full.csv', filtered_dataset_path=root/'filtered.csv',
                               detailed_log_path=root/'logs.json', feature_domain_map=groups)
             self.assertEqual(rows[1][HEADERS.index('source domain')], 'Demographics')
+            reused_rows = build_rows(full_dataset_path=root/'full.csv',
+                filtered_dataset_path=root/'not_read.csv', detailed_log_path=root/'not_read.json',
+                feature_domain_map=groups, detailed_logs=[], filtered_columns=list(frame))
+            self.assertEqual(reused_rows, rows)
+
 
 
 if __name__ == '__main__':
