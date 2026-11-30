@@ -1,57 +1,117 @@
-# Configured mortality training
+# BACTHECOM benchmark training
 
-Run `bash ANALYSIS/04-TRAINING/lablog` from the project root (or run the lablog
-by absolute path from any directory). Activate the modelling environment first,
-or set `PYTHON_BIN` to its Python interpreter. Setup does not train or submit jobs.
+This package prepares and trains full-data models from top-ranked direct
+benchmark runs. `cli.py` defines all user-facing arguments and dispatches to
+the training, preparation, HPC and prediction workflows. The other modules
+provide data handling, pipeline construction, grouped RFECV, Optuna search,
+reporting, plotting and inference helpers.
 
-The lablog selects the highest-version completed preprocessing run and creates
-`ANALYSIS/04-TRAINING/YYYYMMDD_ANALYSIS_NN`. To pin input data or custom settings:
+The package layout is:
 
-```bash
-bash ANALYSIS/04-TRAINING/lablog \
-  --preprocess-dir ANALYSIS/01-PREPROCESS/20260922_bacthecom_v5 \
-  --training-config DOC/bd-tools/bacthecom/modelling/config/training_config.json
-```
+- `cli.py`: defines all command-line arguments and dispatches each workflow.
+- `prepare_from_benchmark.py`: build a training config from the benchmark handoff.
+- `prepare_hpc.py`: generate Slurm launchers; it never submits jobs.
+- `training.py`: validate and train configured runs.
+- `data.py`, `model_pipeline.py`, `rfecv.py`, `optuna_search.py`: training components.
+- `reporting.py`, `plotting.py`, `inference.py`: run outputs and prediction.
 
-`--hpc-config` supplies an optional resource/executor configuration. Defaults live
-in `config/`; each analysis receives editable copies and links to the filtered
-CSV, schema and aligned patient identifiers. Existing analyses remain untouched.
-
-The default run matrix uses CatBoost with seed 42:
-
-| Run | Mode | Target |
-|---|---|---|
-| target_30_catb_seed42 | TARGET | mortalidad_30_dias |
-| target_14_catb_seed42 | TARGET | mortalidad_14_dias |
-| staged_30_14_catb_seed42 | STAGED | target1: mortalidad_30_dias; target2: mortalidad_14_dias |
-
-Remove unwanted runs or add uniquely named runs with `catb`, `lgbm` or `xgb`.
-Targets retain preprocessing's admission-date reference. Stage 2 is fitted only
-among observed 30-day deaths. The deployed 14-day probability is the product of
-the stage-1 probability and stage-2 conditional probability.
-
-Inside the new analysis:
+From `ANALYSIS/04-TRAINING`, run:
 
 ```bash
-# Regenerate after editing training_config.json or hpc_config.json:
 bash lablog
-bash _00_validate.sh
-# Submit the configured training runs as a Slurm array:
-bash _01_run_model.sh
-# Equivalent submission alias:
-bash _00_submit.sh
 ```
 
-Slurm resources and optional Singularity execution are set in `hpc_config.json`.
-Check the partition, interpreter/container and CPU/memory settings for your
-cluster. Each Slurm task validates its selected run before fitting; changed
-training configs require regenerating launchers before submission.
+With no arguments, `lablog` finds the newest prepared run in
+`ANALYSIS/03-ML_BENCHMARK`. It reuses the matching training export when one
+exists; otherwise it collects the run and exports the top models first. It then
+generates launchers in that export folder without submitting jobs. To choose a
+different patient grouping column, set `GROUP_COLUMNS` before running it, for
+example `GROUP_COLUMNS='hospital patient_id' bash lablog`.
 
-The training CLI uses schema predictors and patient-grouped holdout/CV splits,
-fits missingness/outlier/imputation/correlation decisions within training folds,
-and tunes by Optuna. Defaults enable 100 trials, five-fold CV, a grouped holdout,
-SHAP explanations and separate full-data refits. Evaluation artifacts and metrics
-remain separate from `full_model.joblib` deployment artifacts. These are produced
-by training itself; no separate legacy plotting or report scripts are needed.
+The explicit workflow is:
 
-HPC defaults: shared Python `/data/ucct/bi/pipelines/micromamba/envs/bacthecom_env/bin/python`, partition `long_idx`, 4 CPUs and 16 GB per task, 48 hours, at most 3 simultaneous runs. Validation also runs on compute nodes. Job IDs are appended to `submitted_jobs.txt`; logs are under `logs/`. Both config hashes are checked before submission and at job start. No jobs are submitted by lablog.
+```bash
+cd ANALYSIS/03-ML_BENCHMARK
+bash _05_export_models.sh RUN_FOLDER
+cd ../04-TRAINING
+bash lablog --benchmark-export EXPORT_FOLDER --group-columns record_id
+```
+
+Inside the generated export folder, edit `training_config.json` and
+`hpc_config.json`, then run `bash lablog` to regenerate launchers.
+`bash _00_validate.sh` submits validation-only jobs; `bash _01_run_models.sh`
+submits the training array. Both use Slurm. Setup itself does not train or
+submit jobs.
+
+Training preserves each benchmark run's hospital filter, feature view,
+imputation, missingness scenario, model and parameter overrides. If a run has
+no missingness cutoff recorded, training defaults to dropping features with
+more than 50% missing values. A cutoff explicitly recorded as `null` is
+preserved. Each run performs grouped RFECV inside grouped Optuna cross
+validation, then fits a final model on all eligible rows. Binary targets use
+average precision; continuous targets use mean absolute error.
+
+New configs use RFECV steps that remove half the remaining features and one
+permutation repeat per step to limit repeated model fitting. This makes the
+feature path coarser and its importance estimates noisier than a 25% step with
+three repeats; adjust `rfecv.step_fraction` and `rfecv.permutation_repeats` when
+that extra resolution is needed. `training.timeout_seconds` limits Optuna only;
+RFECV runs before and after the search. The default Slurm array throttle is
+eight simultaneous runs and can be raised in `hpc_config.json` to match the
+cluster's available CPUs and memory.
+
+Patient IDs default to `record_id`. Supply multiple columns when patient IDs
+are only unique within a hospital. Do not use `episode_id` as a patient group.
+
+Binary runs report operating points at a fixed 0.50 cutoff and at thresholds
+selected from training-side out-of-fold probabilities, including the Youden
+index (sensitivity + specificity − 1). When nested evaluation is enabled, each
+outer fold's Youden threshold is selected using only its inner training folds
+and evaluated on the held-out outer fold. The independent test cohort is never
+used to select a threshold. Youden is an additional operating point, not a
+guaranteed performance improvement; compare its sensitivity and specificity
+with the fixed cutoff and choose based on the intended clinical use.
+
+For benchmark handoffs, each selected binary configuration is expanded into an
+uncalibrated and a calibrated training run. Both variants use the same selected
+features, preprocessing, and benchmark hyperparameters; calibration uses
+`CalibratedClassifierCV` with sigmoid calibration and three internal folds by
+default. Calibration is evaluated separately and does not replace the
+uncalibrated model unless downstream model selection explicitly chooses it.
+
+Each completed run writes `full_model.joblib`, in-sample training predictions,
+grouped Optuna trials, RFECV histories, plots, sampled row-level SHAP values and
+a summary under `01-training/`. SHAP artifacts are `predictions/shap_values.npz`
+(row-level values), `shap_features.csv` (aligned transformed features and target),
+`shap_matrix.csv` (a directly plottable row-by-feature matrix),
+`shap_importance.csv` (mean absolute values) and `shap_metadata.json` (sample
+sizes, feature order and status). Up to 1000 eligible rows are explained against
+a background sample of up to 100 rows. A SHAP compatibility error is recorded
+in metadata and does not discard a completed model.
+Grouped validation writes hospital, patient-group and event counts to
+`predictions/fold_balance.csv`; nested evaluation also writes
+`predictions/nested_cv/outer_fold_balance.csv`. Fit-specific preprocessing
+directories under `predictions/preprocessing_audit/` record sorted feature
+missingness, correlation pairs and dropped-feature decisions, imputation
+details, IQR bounds and row-level outlier values with the resulting model input.
+Missingness and IQR records distinguish fit rows from their validation rows.
+Nested validation writes equivalent audit directories under each outer fold.
+RFECV checkpoints each completed feature step and grouped fold. Retrying an
+incomplete run resumes those checkpoints and the SQLite Optuna study; do not
+launch two workers for the same run directory at the same time. Progress logs
+include local timestamps for every Optuna trial and RFECV fit/importance stage,
+so long fitting steps can be distinguished from a stalled worker.
+Training predictions are produced by the final model on rows it was fit on;
+use grouped CV scores for performance estimates. To predict from a raw CSV:
+
+```bash
+PYTHONPATH=DOC/bd-tools python -m bacthecom.modelling.cli predict \
+  --run-dir PATH_TO_COMPLETED_RUN --data cohort.csv --output predictions.csv
+```
+
+Benchmark selection used this same cohort, so these outputs are development
+artifacts rather than an independent external evaluation.
+
+Prediction applies the run's hospital filter and emits only matching rows.
+The CSV includes the original `row_index` and available patient/episode
+identifiers so predictions can be joined back to the source data.

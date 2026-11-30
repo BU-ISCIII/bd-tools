@@ -10,5 +10,5 @@
   "memory": "16G",
   "account": null,
   "qos": null,
-  "max_parallel_runs": 3
+  "max_parallel_runs": 100
 }

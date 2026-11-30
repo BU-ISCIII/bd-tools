@@ -1,5 +1,4 @@
 """Generate Slurm scripts from run/config files without ever submitting jobs."""
-import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -12,12 +11,12 @@ def quote(value):
     return shlex.quote(str(value))
 
 
-def generate(config, hpc_path, validate=False):
+def generate(config, hpc_path):
     config = config.resolve()
     hpc_path = hpc_path.resolve()
     root = config.parent
     # Resolve the source project, independently of the analysis folder depth.
-    project = Path(__file__).resolve().parents[5]
+    project = Path(__file__).resolve().parents[4]
     cfg = json.loads(config.read_text())
     hpc = json.loads(hpc_path.read_text())
     runs = [run['name'] for run in cfg['runs']]
@@ -32,9 +31,9 @@ def generate(config, hpc_path, validate=False):
     for field in ('job_name', 'partition', 'time', 'memory', 'account', 'qos'):
         if hpc.get(field) and not re.fullmatch(r'[A-Za-z0-9_:.,-]+', hpc[field]):
             raise ValueError(f'Invalid Slurm {field}')
-    concurrency = hpc['max_parallel_runs']
-    if not isinstance(concurrency, int) or concurrency < 1:
-        raise ValueError('Invalid max_parallel_runs')
+    concurrency = hpc.get('max_parallel_runs')
+    if concurrency is not None and (not isinstance(concurrency, int) or concurrency < 1):
+        raise ValueError('Invalid max_parallel_runs; use null for no application throttle')
     executor = hpc['executor']
     if executor not in ('python', 'singularity'):
         raise ValueError('executor must be python or singularity')
@@ -48,7 +47,7 @@ def generate(config, hpc_path, validate=False):
         setup += '\nsource ' + quote(environment)
     common = f'''#!/bin/bash
 set -euo pipefail
-: "${{SLURM_JOB_ID:?Use _01_run_model.sh to submit training through Slurm}}"
+: "${{SLURM_JOB_ID:?Use _01_run_models.sh to submit training through Slurm}}"
 if (( ${{SLURM_CPUS_PER_TASK:-0}} < {cpus} )); then
     echo 'Insufficient allocated CPUs for configured model threads' >&2
     exit 1
@@ -62,24 +61,25 @@ export OPENBLAS_NUM_THREADS={cpus}
 export MKL_NUM_THREADS={cpus}
 '''
     if executor == 'python':
-        launch = f'{quote(hpc["python_bin"])} -m bacthecom.modelling.staged.cli'
+        launch = f'{quote(hpc["python_bin"])} -m bacthecom.modelling.cli train'
     else:
         image = (root / hpc['container_image']).resolve()
         if not image.is_file():
             raise ValueError(f'Container image missing: {image}')
-        launch = f'singularity exec --cleanenv --bind {quote(str(project) + ":" + str(project))} --env PYTHONPATH={quote(project / "DOC/bd-tools")},MPLBACKEND=Agg,OMP_NUM_THREADS={cpus},OPENBLAS_NUM_THREADS={cpus},MKL_NUM_THREADS={cpus} {quote(image)} python3 -m bacthecom.modelling.staged.cli'
+        launch = f'singularity exec --cleanenv --bind {quote(str(project) + ":" + str(project))} --env PYTHONPATH={quote(project / "DOC/bd-tools")},MPLBACKEND=Agg,OMP_NUM_THREADS={cpus},OPENBLAS_NUM_THREADS={cpus},MKL_NUM_THREADS={cpus} {quote(image)} python3 -m bacthecom.modelling.cli train'
     launcher = common + f'exec {launch} --config {quote(config)} "$@"\n'
     (root / '_run_model.sh').write_text(launcher)
     (root / '_00_validate.sh').write_text(
-        '#!/bin/bash\nset -euo pipefail\nexec bash ' + quote(root / '_00_submit.sh') + ' --validate-only \"$@\"\n')
+        '#!/bin/bash\nset -euo pipefail\nexec bash ' + quote(root / '_01_run_models.sh') + ' --validate-only \"$@\"\n')
     (root / 'logs').mkdir(exist_ok=True)
     directives = [f'--job-name={hpc["job_name"]}', f'--chdir={quote(root)}',
                   f'--output={quote(root / "logs/%x_%A_%a.out")}', f'--error={quote(root / "logs/%x_%A_%a.err")}',
                   f'--time={hpc["time"]}', '--ntasks=1', f'--cpus-per-task={cpus}', f'--mem={hpc["memory"]}',
-                  f'--array=0-{len(runs)-1}%{min(concurrency, len(runs))}']
+                  f'--array=0-{len(runs)-1}' + (f'%{min(concurrency, len(runs))}' if concurrency is not None else '')]
     for field in ('partition', 'account', 'qos'):
         if hpc.get(field):
             directives.append(f'--{field}={hpc[field]}')
+    runs_array = '\n'.join('    ' + quote(run) for run in runs)
     digest = hashlib.sha256(config.read_bytes()).hexdigest()
     hpc_digest = hashlib.sha256(hpc_path.read_bytes()).hexdigest()
     guard = f'''
@@ -93,7 +93,8 @@ fi
 set -euo pipefail
 cd {quote(root)}
 {guard}
-RUNS=({' '.join(quote(r) for r in runs)})
+RUNS=(
+{runs_array})
 TASK_ID="${{SLURM_ARRAY_TASK_ID:?Submit as a Slurm array}}"
 if [[ ! "$TASK_ID" =~ ^[0-9]+$ ]] || (( TASK_ID >= ${{#RUNS[@]}} )); then
     echo 'Invalid Slurm array task index' >&2
@@ -124,28 +125,25 @@ JOB_ID=$(sbatch --parsable training.sbatch "$@")
 printf '%s\n' "$JOB_ID" | tee -a submitted_jobs.txt
 printf 'Submitted array %s. Logs: %s/logs/\n' "$JOB_ID" "$PWD"
 '''
-    (root / '_00_submit.sh').write_text(submit)
-    (root / '_01_run_model.sh').write_text(
-        '#!/bin/bash\nset -euo pipefail\nexec bash ' + quote(root / '_00_submit.sh') + ' "$@"\n')
-    for filename in ('_00_validate.sh', '_01_run_model.sh', '_00_submit.sh', '_run_model.sh', 'training.sbatch'):
+    # Public launchers: validation first, then the complete configured array.
+    (root / '_01_run_models.sh').write_text(submit)
+    obsolete_plotter = root / '_02_plots.sh'
+    if obsolete_plotter.exists():
+        obsolete_plotter.unlink()
+    (root / '_00_validate.sh').write_text(
+        '#!/bin/bash\nset -euo pipefail\nexec bash ' + quote(root / '_01_run_models.sh') + ' --validate-only "$@"\n')
+    # Remove obsolete launcher names from workspaces generated by earlier
+    # versions; the internal worker remains intentionally separate.
+    for filename in ('_00_submit.sh', '_01_run_model.sh'):
+        obsolete = root / filename
+        if obsolete.is_file() or obsolete.is_symlink():
+            obsolete.unlink()
+    for filename in ('_00_validate.sh', '_01_run_models.sh', '_run_model.sh', 'training.sbatch'):
         path = root / filename
         path.chmod(path.stat().st_mode | 0o110)
         subprocess.run(['bash', '-n', str(path)], check=True)
-    # This uses the same executor/environment as the scheduled jobs, but only validates.
-    if validate:
-        raise ValueError('Use --skip-validation to generate scripts, then _00_validate.sh to submit validation on compute nodes.')
-    manifest = {'config_sha256': digest, 'runs': runs, 'executor': executor, 'cpus_per_task': cpus,
-                'status': ('scripts generated; configured environment and data preflight passed; no jobs submitted'
-                           if validate else 'scripts generated; data preflight pending; no jobs submitted')}
-    (root / 'hpc_preflight.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print('Prepared training.sbatch, _00_submit.sh and _01_run_model.sh. No jobs submitted.')
-    print(f'When ready: bash {root / "_00_submit.sh"}')
+    print('Prepared training.sbatch, _00_validate.sh and _01_run_models.sh. No jobs submitted.')
+    print(f'Validate: bash {root / "_00_validate.sh"}')
+    print(f'Train:    bash {root / "_01_run_models.sh"}')
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', required=True, type=Path)
-    parser.add_argument('--hpc-config', required=True, type=Path)
-    parser.add_argument('--skip-validation', action='store_true', help='Generate launchers only; validate separately before training.')
-    args = parser.parse_args()
-    generate(args.config, args.hpc_config, validate=False)
