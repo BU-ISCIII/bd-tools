@@ -35,7 +35,7 @@ REPORT_TEST_COLOR = "#E69F00"
 REPORT_REFERENCE_COLOR = "#6F6F6F"
 REPORT_GRID_COLOR = "#D0D7DE"
 REPORT_BOX_EDGE_COLOR = "#8C959F"
-REPORT_CONFUSION_CMAP = "YlGnBu"
+REPORT_CONFUSION_CMAP = "Blues"
 REPORT_LINE_COLORS = [
     REPORT_VALIDATION_COLOR,
     REPORT_TEST_COLOR,
@@ -46,10 +46,16 @@ REPORT_LINE_COLORS = [
     "#F0E442",
     "#000000",
 ]
+REPORT_DPI = 300
 
 
-def job_output_dir(base_output_dir: Path, job: BenchmarkJob) -> Path:
-    return base_output_dir / "jobs" / job.slug
+def job_output_dir(
+    base_output_dir: Path,
+    job: BenchmarkJob,
+    job_context: Dict[str, Any] | None = None,
+) -> Path:
+    slug = (job_context or {}).get("job_slug") or job.slug
+    return base_output_dir / "jobs" / slug
 
 
 def write_diagnostics_manifest(
@@ -75,13 +81,24 @@ def write_job_summary(
     extra: Dict[str, Any] | None = None,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
+    target_payload = asdict(job.target)
+    if target_payload["task_type"] == "conditional_binary":
+        target_payload["configured_task_type"] = target_payload["task_type"]
+        target_payload["task_type"] = "binary"
     payload: Dict[str, Any] = {
         "status": status,
-        "target": asdict(job.target),
+        "target": target_payload,
         "model": job.model_name,
         "feature_policy": asdict(job.feature_policy),
         "feature_view": asdict(job.feature_view),
         "feature_set": asdict(job.feature_set),
+        "oversampling": job.oversampling,
+        "encoder_architecture": job.encoder_architecture,
+        "representation_strategy": job.representation_strategy,
+        "latent_dimension": job.latent_dimension,
+        "corruption_rate": job.corruption_rate,
+        "mortality_loss_weight": job.mortality_loss_weight,
+        "missingness_mask": job.missingness_mask,
         "job_index": job.index,
         "resources": asdict(resources),
         "metrics": metrics or {},
@@ -223,7 +240,15 @@ def _comparison_table(items: list[dict[str, Any]]) -> pd.DataFrame:
         target = summary.get("target", {})
         feature_view = summary.get("feature_view", {})
         feature_set = summary.get("feature_set", {})
+        job_context = summary.get("job_context", {})
         main_metric = summary.get("main_metric") or target.get("main_metric")
+        threshold = job_context.get(
+            "missingness_threshold",
+            summary.get("feature_policy", {}).get("max_feature_missing_fraction"),
+        )
+        scenario = job_context.get("missingness_scenario")
+        if scenario is None:
+            scenario = "no_feature_drop" if threshold in (None, "", "none") else f"drop{int(float(threshold) * 100)}"
         row = {
             "job_slug": item["job_dir"].name,
             "target": target.get("name"),
@@ -233,11 +258,26 @@ def _comparison_table(items: list[dict[str, Any]]) -> pd.DataFrame:
             "feature_policy": summary.get("feature_policy", {}).get("name"),
             "feature_view": feature_view.get("name"),
             "feature_set": feature_set.get("name"),
+            "oversampling": summary.get("oversampling", "none"),
+            "hospital_filter": job_context.get("hospital_filter", summary.get("hospital_filter")),
+            "imputation_method": job_context.get("imputation_method"),
+            "drop50": job_context.get("drop50"),
+            "missingness_scenario": scenario,
+            "missingness_threshold": threshold,
             "n_rows": summary.get("n_rows"),
             "train_rows": summary.get("train_rows"),
             "test_rows": summary.get("test_rows"),
             "n_features": summary.get("n_features"),
         }
+        evaluation_comparison = summary.get("evaluation_comparison", {})
+        row["evaluation_comparison_metric"] = evaluation_comparison.get("metric")
+        row["pooled_metric"] = evaluation_comparison.get("pooled")
+        row["leave_one_cohort_out_metric"] = evaluation_comparison.get(
+            "leave_one_cohort_out"
+        )
+        row["leave_one_cohort_out_minus_pooled"] = evaluation_comparison.get(
+            "difference"
+        )
         for split_name, split_metrics in summary.get("metrics", {}).items():
             prefix = "validation" if split_name == "validation_cv" else split_name
             for metric, value in split_metrics.items():
@@ -259,15 +299,21 @@ def _ranking_table(comparison: pd.DataFrame) -> pd.DataFrame:
     if comparison.empty:
         return comparison
     ranked_groups = []
+    lower_is_better = {
+        "log_loss", "mae", "mean_absolute_error", "mse", "rmse",
+        "root_mean_squared_error",
+    }
     for target, target_df in comparison.groupby("target", dropna=False):
         ranked = target_df.copy()
+        metric = ranked["main_metric"].dropna()
+        ascending = bool(len(metric) and metric.iloc[0] in lower_is_better)
         ranked["validation_rank"] = ranked["validation_main_metric"].rank(
-            ascending=False,
+            ascending=ascending,
             method="min",
             na_option="bottom",
         )
         ranked["test_rank"] = ranked["test_main_metric"].rank(
-            ascending=False,
+            ascending=ascending,
             method="min",
             na_option="bottom",
         )
@@ -329,7 +375,7 @@ def _write_validation_test_plots(
         ax.set_title(f"Validation vs Test: {target}")
         fig.tight_layout()
         path = target_dir / f"validation_vs_test__{safe_target}.png"
-        fig.savefig(path, dpi=160, bbox_inches="tight")
+        fig.savefig(path, dpi=REPORT_DPI, bbox_inches="tight")
         plt.close(fig)
         files.append(str(path))
 
@@ -338,7 +384,10 @@ def _write_validation_test_plots(
             continue
         ordered = target_df.sort_values(
             f"validation_{metric_panels[0][0]}",
-            ascending=False,
+            ascending=(target_df["main_metric"].iloc[0] in {
+                "log_loss", "mae", "mean_absolute_error", "mse", "rmse",
+                "root_mean_squared_error",
+            }),
             na_position="last",
         )
         panel_height = max(4.4, len(ordered) * 0.72 + 2.2)
@@ -386,7 +435,7 @@ def _write_validation_test_plots(
             ax.legend(loc="lower right")
         fig.subplots_adjust(left=0.32, right=0.96, top=0.96, bottom=0.04, hspace=0.42)
         path = target_dir / f"validation_test_metric_bars__{safe_target}.png"
-        fig.savefig(path, dpi=160, bbox_inches="tight")
+        fig.savefig(path, dpi=REPORT_DPI, bbox_inches="tight")
         plt.close(fig)
         files.append(str(path))
     return files
@@ -441,7 +490,7 @@ def _write_prediction_diagnostics(
             },
         )
     fig.subplots_adjust(left=0.10, right=0.72, top=0.86, bottom=0.14)
-    fig.savefig(cm_path, dpi=160, bbox_inches="tight")
+    fig.savefig(cm_path, dpi=REPORT_DPI, bbox_inches="tight")
     plt.close(fig)
     rows.append(_artifact_row(summary, split, "confusion_matrix", cm_path))
 
@@ -462,7 +511,7 @@ def _write_prediction_diagnostics(
         )
         ax.set_title(f"{split.title()} ROC\n{job_slug}")
         fig.tight_layout()
-        fig.savefig(roc_path, dpi=160, bbox_inches="tight")
+        fig.savefig(roc_path, dpi=REPORT_DPI, bbox_inches="tight")
         plt.close(fig)
         rows.append(_artifact_row(summary, split, "roc_curve", roc_path))
 
@@ -476,7 +525,7 @@ def _write_prediction_diagnostics(
         )
         ax.set_title(f"{split.title()} Precision-Recall\n{job_slug}")
         fig.tight_layout()
-        fig.savefig(pr_path, dpi=160, bbox_inches="tight")
+        fig.savefig(pr_path, dpi=REPORT_DPI, bbox_inches="tight")
         plt.close(fig)
         rows.append(_artifact_row(summary, split, "pr_curve", pr_path))
 
@@ -501,7 +550,7 @@ def _write_prediction_diagnostics(
         ax.set_title(f"{split.title()} Calibration\n{job_slug}")
         ax.legend()
         fig.tight_layout()
-        fig.savefig(calibration_path, dpi=160, bbox_inches="tight")
+        fig.savefig(calibration_path, dpi=REPORT_DPI, bbox_inches="tight")
         plt.close(fig)
         rows.append(_artifact_row(summary, split, "calibration_curve", calibration_path))
     elif proba_columns:
@@ -533,7 +582,7 @@ def _write_prediction_diagnostics(
             ax_roc.set_title(f"{split.title()} OvR ROC\n{job_slug}")
             ax_roc.legend(fontsize=7)
             fig_roc.tight_layout()
-            fig_roc.savefig(roc_path, dpi=160, bbox_inches="tight")
+            fig_roc.savefig(roc_path, dpi=REPORT_DPI, bbox_inches="tight")
             rows.append(_artifact_row(summary, split, "roc_curve_ovr", roc_path))
 
             ax_pr.set_xlabel("Recall")
@@ -541,7 +590,7 @@ def _write_prediction_diagnostics(
             ax_pr.set_title(f"{split.title()} OvR Precision-Recall\n{job_slug}")
             ax_pr.legend(fontsize=7)
             fig_pr.tight_layout()
-            fig_pr.savefig(pr_path, dpi=160, bbox_inches="tight")
+            fig_pr.savefig(pr_path, dpi=REPORT_DPI, bbox_inches="tight")
             rows.append(_artifact_row(summary, split, "pr_curve_ovr", pr_path))
         plt.close(fig_roc)
         plt.close(fig_pr)
@@ -570,7 +619,7 @@ def _write_prediction_diagnostics(
             ax.set_title(f"{split.title()} OvR Calibration\n{job_slug}")
             ax.legend(fontsize=7)
             fig.tight_layout()
-            fig.savefig(calibration_path, dpi=160, bbox_inches="tight")
+            fig.savefig(calibration_path, dpi=REPORT_DPI, bbox_inches="tight")
             rows.append(
                 _artifact_row(summary, split, "calibration_curve_ovr", calibration_path)
             )
@@ -900,7 +949,7 @@ def _threshold_summary_table(threshold_metrics: pd.DataFrame) -> pd.DataFrame:
     }
     metrics = threshold_metrics.copy()
     metrics["youden_j"] = metrics["sensitivity"] + metrics["specificity"] - 1
-    group_columns = ["job_slug", "target", "model", "feature_view", "feature_set", "split"]
+    group_columns = ["job_slug", "target", "model", "feature_view", "feature_set", "oversampling", "split"]
     for group_key, group in metrics.groupby(group_columns, dropna=False):
         group_values = dict(zip(group_columns, group_key))
         for criterion, metric_column in criteria.items():
@@ -1122,6 +1171,18 @@ def _positive_probability_column(summary: dict[str, Any], proba_columns: list[st
     positive = summary.get("target", {}).get("positive_label")
     if positive is not None and f"proba_{positive}" in proba_columns:
         return f"proba_{positive}"
+    if positive is not None:
+        try:
+            positive_numeric = float(positive)
+        except (TypeError, ValueError):
+            positive_numeric = None
+        if positive_numeric is not None:
+            for column in proba_columns:
+                try:
+                    if float(column.removeprefix("proba_")) == positive_numeric:
+                        return column
+                except ValueError:
+                    continue
     if "proba_1" in proba_columns:
         return "proba_1"
     return sorted(proba_columns)[-1]
@@ -1185,6 +1246,7 @@ def _job_slug(summary: dict[str, Any]) -> str:
             str(summary.get("model")),
             str(summary.get("feature_view", {}).get("name")),
             str(summary.get("feature_set", {}).get("name")),
+            str(summary.get("oversampling", "none")),
         ]
     )
 

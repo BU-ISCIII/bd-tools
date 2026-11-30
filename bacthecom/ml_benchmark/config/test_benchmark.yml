@@ -7,7 +7,7 @@
 data:
   # CSV with one row per modelling unit.
   path: tests/data/example_filtered.csv
-  # Optional sample-weight column. Leave empty/null if not used.
+  # Optional sample-weight column.
   weight_column:
   # Outcome-like columns that must be removed from X for every target.
   target_like_columns:

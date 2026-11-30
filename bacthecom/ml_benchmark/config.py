@@ -89,6 +89,8 @@ def _load_feature_views(config: Dict[str, Any]) -> List[FeatureViewSpec]:
                 exclude_columns=list(item.get("exclude_columns", [])),
                 exclude_patterns=list(item.get("exclude_patterns", [])),
                 groups=dict(item.get("groups", {})),
+                qcut_numeric=item.get("qcut_numeric"),
+                qcut_bins=(int(item["qcut_bins"]) if item.get("qcut_bins") is not None else None),
             )
         )
     return views
@@ -140,6 +142,7 @@ def _load_feature_policies(config: Dict[str, Any]) -> Dict[str, FeaturePolicySpe
             scale=item.get("scale", "none"),
             impute_numeric=item.get("impute_numeric", "median"),
             impute_categorical=item.get("impute_categorical", "most_frequent"),
+            max_feature_missing_fraction=item.get("max_feature_missing_fraction"),
             qcut_numeric=item.get("qcut_numeric", "none"),
             qcut_bins=int(item.get("qcut_bins", 4)),
             iqr_outlier_handling=item.get("iqr_outlier_handling", "none"),
@@ -192,6 +195,9 @@ def _load_split(config: Dict[str, Any]) -> SplitSpec:
         cv_splits=int(raw.get("cv_splits", 5)),
         random_state=int(raw.get("random_state", 42)),
         stratify=bool(raw.get("stratify", True)),
+        evaluations=list(raw.get("evaluations", ["stratified_pooled"])),
+        cohort_column=str(raw.get("cohort_column", "hospital")),
+        group_column=raw.get("group_column", "record_id"),
     )
 
 
@@ -273,7 +279,7 @@ def _load_tuning(config: Dict[str, Any]) -> TuningSpec:
         ),
         cv_splits=int(raw.get("cv_splits", 3)),
         metric=raw.get("metric"),
-        direction=raw.get("direction", "maximize"),
+        direction=raw.get("direction", "auto"),
         reuse_existing=bool(raw.get("reuse_existing", True)),
         storage=raw.get("storage", "sqlite"),
         models=list(raw.get("models", [])),

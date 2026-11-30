@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from xgboost import XGBClassifier
+from xgboost import XGBClassifier, XGBRegressor
 
 from ..types import ModelSpec
 
 
 def build_xgboost(task_type: str, random_state: int = 42, n_jobs: int = 1, **kwargs):
-    objective = "binary:logistic" if task_type == "binary" else "multi:softprob"
-    return XGBClassifier(
+    estimator_class = XGBRegressor if task_type == "continuous" else XGBClassifier
+    objective = "reg:squarederror" if task_type == "continuous" else (
+        "binary:logistic" if task_type == "binary" else "multi:softprob"
+    )
+    params = dict(
         objective=objective,
         n_estimators=kwargs.get("n_estimators", 500),
         learning_rate=kwargs.get("learning_rate", 0.05),
@@ -23,6 +26,9 @@ def build_xgboost(task_type: str, random_state: int = 42, n_jobs: int = 1, **kwa
         n_jobs=n_jobs,
         verbosity=0,
     )
+    if task_type == "binary":
+        params["scale_pos_weight"] = kwargs.get("scale_pos_weight", 1.0)
+    return estimator_class(**params)
 
 
 def suggest_xgboost_params(trial, task_type: str):

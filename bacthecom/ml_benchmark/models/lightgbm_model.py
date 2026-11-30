@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from lightgbm import LGBMClassifier
+from lightgbm import LGBMClassifier, LGBMRegressor
 
 from ..types import ModelSpec
 
 
 def build_lightgbm(task_type: str, random_state: int = 42, n_jobs: int = 1, **kwargs):
-    objective = "binary" if task_type == "binary" else "multiclass"
-    return LGBMClassifier(
+    estimator_class = LGBMRegressor if task_type == "continuous" else LGBMClassifier
+    objective = "regression" if task_type == "continuous" else (
+        "binary" if task_type == "binary" else "multiclass"
+    )
+    params = dict(
         objective=objective,
         n_estimators=kwargs.get("n_estimators", 500),
         learning_rate=kwargs.get("learning_rate", 0.05),
@@ -20,11 +23,13 @@ def build_lightgbm(task_type: str, random_state: int = 42, n_jobs: int = 1, **kw
         colsample_bytree=kwargs.get("colsample_bytree", 1.0),
         reg_alpha=kwargs.get("reg_alpha", 0.0),
         reg_lambda=kwargs.get("reg_lambda", 0.0),
-        class_weight=kwargs.get("class_weight", "balanced"),
+        class_weight=(None if task_type == "continuous" else
+                      kwargs.get("class_weight", "balanced")),
         random_state=random_state,
         n_jobs=n_jobs,
         verbosity=-1,
     )
+    return estimator_class(**params)
 
 
 def suggest_lightgbm_params(trial, task_type: str):

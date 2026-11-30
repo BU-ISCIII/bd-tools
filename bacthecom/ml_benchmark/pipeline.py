@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import List, Sequence
 from uuid import uuid4
@@ -18,7 +19,9 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.calibration import CalibratedClassifierCV
-from sklearn.impute import SimpleImputer
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.experimental import enable_iterative_imputer  # noqa: F401
+from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.metrics import f1_score, roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import Pipeline
@@ -30,9 +33,33 @@ from sklearn.preprocessing import (
 )
 
 from .types import BenchmarkJob, ModelSpec, PipelineBuildResult, ShapRFECVSpec
+from .oversampling import AdaptiveSMOTENC, MixedTypeImputer
 
 
 SHAP_RFECV_CACHE_SCHEMA_VERSION = 2
+
+
+def _safe_model_feature_names(names: Sequence[str]) -> list[str]:
+    """Return unique feature names accepted by tree-library backends.
+
+    One-hot encoding includes category values in column names. Clinical text
+    values can contain commas, brackets, braces, quotes or colons, which are
+    rejected by LightGBM's JSON feature-name parser. Keep names readable while
+    replacing unsafe characters and deterministically disambiguating clashes.
+    """
+    result = []
+    used = set()
+    for position, name in enumerate(names):
+        clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("_")
+        clean = clean or f"feature_{position + 1}"
+        candidate = clean
+        suffix = 2
+        while candidate in used:
+            candidate = f"{clean}_{suffix}"
+            suffix += 1
+        used.add(candidate)
+        result.append(candidate)
+    return result
 
 
 class CorrelationFilter(BaseEstimator, TransformerMixin):
@@ -64,8 +91,14 @@ class CorrelationFilter(BaseEstimator, TransformerMixin):
             return self
 
         frame = _as_frame(X, self.feature_names_in_)
-        corr = frame.corr(method="spearman").abs().fillna(0.0)
-        variances = frame.var()
+        # Native CatBoost pipelines intentionally retain categorical strings.
+        # Correlation filtering is a numeric-predictor operation; categorical
+        # columns must pass through unchanged rather than being coerced.
+        numeric = frame.select_dtypes(include=["number", "bool"])
+        if numeric.shape[1] < 2:
+            return self
+        corr = numeric.corr(method="spearman").abs().fillna(0.0)
+        variances = numeric.var()
         self.correlation_matrix_ = corr
         col_order = variances.sort_values(ascending=False).index.tolist()
 
@@ -253,9 +286,14 @@ class ShapRFECVSelector(BaseEstimator, TransformerMixin):
                     "n_features": len(current_features),
                     "cv_score": score,
                     "best_score_so_far": None if best_score == -np.inf else best_score,
+                    "metric_delta": None,
                     "removed_features": [],
                 }
             )
+            if len(self.history_) > 1 and score is not None:
+                previous = self.history_[-2].get("cv_score")
+                if previous is not None:
+                    self.history_[-1]["metric_delta"] = float(score - previous)
             if len(current_features) <= target_count:
                 break
             if importances.empty:
@@ -413,7 +451,17 @@ class ShapRFECVSelector(BaseEstimator, TransformerMixin):
         X: pd.DataFrame,
         y,
     ) -> tuple[pd.DataFrame, pd.Series]:
-        y_series = pd.Series(y, index=X.index)
+        # Pipeline samplers can replace or extend the feature index while
+        # preserving the target Series' original labels. At this point X and y
+        # are aligned by row position, so rebuild the target on X's index
+        # positionally instead of allowing pandas to align by stale labels.
+        y_values = y.to_numpy() if isinstance(y, pd.Series) else np.asarray(y)
+        if len(y_values) != len(X):
+            raise ValueError(
+                "Feature selection received different row counts for X and y: "
+                f"{len(X)} and {len(y_values)}."
+            )
+        y_series = pd.Series(y_values, index=X.index)
         if self.max_selector_rows is None or len(X) <= self.max_selector_rows:
             return X, y_series
 
@@ -508,10 +556,12 @@ class BenchmarkPreprocessor(BaseEstimator, TransformerMixin):
         scale: str,
         impute_numeric: str = "median",
         impute_categorical: str = "most_frequent",
+        max_feature_missing_fraction: float | None = None,
         qcut_numeric: str = "none",
         qcut_bins: int = 4,
         iqr_outlier_handling: str = "none",
         iqr_multiplier: float = 3.0,
+        add_missingness_mask: bool = False,
     ):
         self.numeric_columns = numeric_columns
         self.categorical_columns = categorical_columns
@@ -519,17 +569,51 @@ class BenchmarkPreprocessor(BaseEstimator, TransformerMixin):
         self.scale = scale
         self.impute_numeric = impute_numeric
         self.impute_categorical = impute_categorical
+        self.max_feature_missing_fraction = max_feature_missing_fraction
         self.qcut_numeric = qcut_numeric
         self.qcut_bins = qcut_bins
         self.iqr_outlier_handling = iqr_outlier_handling
         self.iqr_multiplier = iqr_multiplier
+        self.add_missingness_mask = add_missingness_mask
 
     def fit(self, X, y=None):
         # Called by sklearn Pipeline.fit on training rows only. Everything
         # learned here is later reused by transform on validation/test rows.
-        numeric_columns = list(self.numeric_columns)
-        categorical_columns = list(self.categorical_columns)
-        X = _as_frame(X, numeric_columns + categorical_columns)
+        input_numeric_columns = list(self.numeric_columns)
+        input_categorical_columns = list(self.categorical_columns)
+        X = _as_frame(X, input_numeric_columns + input_categorical_columns)
+        available_columns = set(X.columns)
+        numeric_columns = [
+            col for col in input_numeric_columns if col in available_columns
+        ]
+        categorical_columns = [
+            col for col in input_categorical_columns if col in available_columns
+        ]
+        self.dropped_missing_features_ = [
+            col for col in input_numeric_columns + input_categorical_columns
+            if col not in available_columns
+        ]
+        newly_dropped = []
+        if self.max_feature_missing_fraction is not None:
+            threshold = float(self.max_feature_missing_fraction)
+            if not 0 <= threshold <= 1:
+                raise ValueError("max_feature_missing_fraction must be between 0 and 1.")
+            missing = X.isna().mean()
+            newly_dropped = [col for col in X.columns if missing[col] > threshold]
+            self.dropped_missing_features_.extend(newly_dropped)
+            numeric_columns = [col for col in numeric_columns if col not in newly_dropped]
+            categorical_columns = [col for col in categorical_columns if col not in newly_dropped]
+        if not numeric_columns and not categorical_columns:
+            raise ValueError("Missingness threshold removed every predictor.")
+        self.numeric_columns_ = numeric_columns
+        self.categorical_columns_ = categorical_columns
+        self.mask_source_columns_ = [
+            column for column in numeric_columns + categorical_columns if column in X.columns
+        ]
+        if self.add_missingness_mask:
+            self.mask_columns_ = [f"missing__{column}" for column in self.mask_source_columns_]
+        else:
+            self.mask_columns_ = []
         self.numeric_pipeline_ = NumericFeatureBuilder(
             impute_numeric=self.impute_numeric,
             scale=self.scale,
@@ -577,23 +661,33 @@ class BenchmarkPreprocessor(BaseEstimator, TransformerMixin):
             categorical_names = categorical_columns
         else:
             categorical_names = []
-        self.feature_names_out_ = numeric_names + categorical_names
+        self.original_feature_names_out_ = numeric_names + categorical_names + self.mask_columns_
+        self.feature_names_out_ = _safe_model_feature_names(
+            self.original_feature_names_out_
+        )
         return self
 
     def transform(self, X):
         # Called by Pipeline.predict/predict_proba for validation/test rows.
         # Use the already-fitted numeric pipeline, imputer, and encoder only.
-        numeric_columns = list(self.numeric_columns)
-        categorical_columns = list(self.categorical_columns)
+        numeric_columns = list(self.numeric_columns_)
+        categorical_columns = list(self.categorical_columns_)
         X = _as_frame(X, numeric_columns + categorical_columns)
         numeric = self.numeric_pipeline_.transform(X[numeric_columns])
         numeric_df = _as_frame(
             numeric,
-            self.numeric_pipeline_.get_feature_names_out(self.numeric_columns),
+            self.numeric_pipeline_.get_feature_names_out(numeric_columns),
         )
         numeric_df.index = X.index
         if not categorical_columns:
-            return numeric_df
+            if self.add_missingness_mask:
+                mask = X[self.mask_source_columns_].notna().astype(float)
+                mask.columns = self.mask_columns_
+                output = pd.concat([numeric_df, mask], axis=1)
+            else:
+                output = numeric_df
+            output.columns = self.feature_names_out_
+            return output
 
         cat_frame = X[categorical_columns].where(X[categorical_columns].notna(), np.nan)
         cat_values = self.categorical_imputer_.transform(cat_frame)
@@ -614,7 +708,13 @@ class BenchmarkPreprocessor(BaseEstimator, TransformerMixin):
             )
         else:
             categorical_df = pd.DataFrame(index=X.index)
-        return pd.concat([numeric_df, categorical_df], axis=1)
+        output = pd.concat([numeric_df, categorical_df], axis=1)
+        if self.add_missingness_mask:
+            mask = X[self.mask_source_columns_].notna().astype(float)
+            mask.columns = self.mask_columns_
+            output = pd.concat([output, mask], axis=1)
+        output.columns = self.feature_names_out_
+        return output
 
     def get_feature_names_out(self, input_features=None):
         return np.asarray(self.feature_names_out_)
@@ -640,7 +740,11 @@ class NumericFeatureBuilder(BaseEstimator, TransformerMixin):
         self.iqr_multiplier = iqr_multiplier
 
     def fit(self, X, y=None):
-        X = _as_frame(X, _feature_names(X)).apply(pd.to_numeric, errors="coerce")
+        X = (
+            _as_frame(X, _feature_names(X))
+            .apply(pd.to_numeric, errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+        )
         self.feature_names_in_ = list(X.columns)
         if not self.feature_names_in_:
             self.iqr_bounds_ = {}
@@ -697,23 +801,45 @@ class NumericFeatureBuilder(BaseEstimator, TransformerMixin):
             )
 
         expanded = self._append_qcut(cleaned)
-        self.imputer_ = _simple_imputer(strategy=self.impute_numeric)
-        imputed = self.imputer_.fit_transform(expanded)
-        self.scaler_ = _numeric_scaler(self.scale)
-        if self.scaler_ is not None:
-            self.scaler_.fit(imputed)
+        if self.impute_numeric == "native_nan":
+            if self.scale != "none":
+                raise ValueError("native_nan requires scale='none'")
+            self.imputer_ = None
+            self.scaler_ = None
+            imputed = expanded.to_numpy(dtype=float)
+        else:
+            self.imputer_ = _simple_imputer(strategy=self.impute_numeric)
+            if self.impute_numeric == "mice":
+                # IterativeImputer can extrapolate wildly on highly collinear
+                # clinical variables. Keep imputations within the finite range
+                # observed in the training fold; this is train-fitted and also
+                # prevents overflow reaching downstream estimators.
+                finite_values = expanded.replace([np.inf, -np.inf], np.nan)
+                lower = finite_values.min(axis=0, skipna=True).to_numpy(dtype=float)
+                upper = finite_values.max(axis=0, skipna=True).to_numpy(dtype=float)
+                lower = np.where(np.isfinite(lower), lower, -1.0e12)
+                upper = np.where(np.isfinite(upper), upper, 1.0e12)
+                self.imputer_.set_params(min_value=lower, max_value=upper)
+            imputed = self.imputer_.fit_transform(expanded)
+            self.scaler_ = _numeric_scaler(self.scale)
+            if self.scaler_ is not None:
+                self.scaler_.fit(imputed)
         self.feature_names_out_ = list(expanded.columns)
         return self
 
     def transform(self, X):
         # Apply train-fitted IQR bounds, qcut bins, imputer values, and scaler
         # parameters. This method must not learn from validation/test rows.
-        X = _as_frame(X, self.feature_names_in_).apply(pd.to_numeric, errors="coerce")
+        X = (
+            _as_frame(X, self.feature_names_in_)
+            .apply(pd.to_numeric, errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+        )
         if not self.feature_names_out_:
             return pd.DataFrame(index=X.index)
 
         expanded = self._append_qcut(self._apply_iqr(X))
-        imputed = self.imputer_.transform(expanded)
+        imputed = expanded.to_numpy(dtype=float) if self.imputer_ is None else self.imputer_.transform(expanded)
         if self.scaler_ is not None:
             imputed = self.scaler_.transform(imputed)
         return pd.DataFrame(imputed, columns=self.feature_names_out_, index=X.index)
@@ -760,6 +886,7 @@ def build_benchmark_pipeline(
     model_spec: ModelSpec,
     numeric_columns: Sequence[str],
     categorical_columns: Sequence[str],
+    max_feature_missing_fraction: float | None = None,
     random_state: int,
     n_jobs: int,
     model_params: dict | None = None,
@@ -767,6 +894,7 @@ def build_benchmark_pipeline(
     feature_selection_estimator_params: dict | None = None,
     feature_selection_cache_dir: str | None = None,
     feature_selection_cache_key: str | None = None,
+    autoencoder_options: dict | None = None,
 ) -> PipelineBuildResult:
     """Build a leakage-safe sklearn pipeline for one benchmark job."""
     notes: List[str] = []
@@ -774,20 +902,27 @@ def build_benchmark_pipeline(
     categorical_columns = list(categorical_columns)
     shap_rfecv = feature_selection or ShapRFECVSpec()
 
+    categorical_handling = job.feature_policy.categorical_handling
+    if job.encoder_architecture != "none" and categorical_handling == "native":
+        categorical_handling = "one_hot"
+        notes.append("Encoder jobs force one-hot categorical preprocessing before the numeric encoder.")
+
     preprocessor = build_preprocessor(
         numeric_columns=numeric_columns,
         categorical_columns=categorical_columns,
-        categorical_handling=job.feature_policy.categorical_handling,
+        categorical_handling=categorical_handling,
         scale=job.feature_policy.scale,
         impute_numeric=job.feature_policy.impute_numeric,
         impute_categorical=job.feature_policy.impute_categorical,
+        max_feature_missing_fraction=max_feature_missing_fraction,
         qcut_numeric=job.feature_policy.qcut_numeric,
         qcut_bins=job.feature_policy.qcut_bins,
         iqr_outlier_handling=job.feature_policy.iqr_outlier_handling,
         iqr_multiplier=job.feature_policy.iqr_multiplier,
+        add_missingness_mask=job.missingness_indicators,
     )
     base_estimator = model_spec.build_estimator(
-        task_type=job.target.task_type,
+        task_type=("binary" if job.target.task_type == "conditional_binary" else job.target.task_type),
         random_state=random_state,
         n_jobs=n_jobs,
         **(model_params or {}),
@@ -816,10 +951,40 @@ def build_benchmark_pipeline(
             "CalibratedClassifierCV wraps the final estimator and is fitted inside "
             "each training split."
         )
+    if job.encoder_architecture != "none":
+        notes.append(
+            f"{job.encoder_architecture} autoencoder with {job.representation_strategy} "
+            "representation is fitted inside each training split."
+        )
 
-    pipeline = Pipeline(
-        steps=[
+    steps = []
+    if job.oversampling == "smotenc":
+        if job.encoder_architecture != "none":
+            raise ValueError(
+                "SMOTENC and fold-fitted autoencoders cannot currently be combined: "
+                "SMOTENC would erase the original missingness mask before encoding."
+            )
+        if job.target.task_type not in {"binary", "multiclass", "conditional_binary"}:
+            raise ValueError("SMOTENC is only available for classification targets")
+        if not categorical_columns:
+            raise ValueError("SMOTENC requires at least one categorical predictor in the selected feature view")
+        steps.extend([
+            ("smotenc_impute", MixedTypeImputer(
+                numeric_columns=numeric_columns,
+                categorical_columns=categorical_columns,
+                numeric_strategy=job.feature_policy.impute_numeric,
+                max_feature_missing_fraction=max_feature_missing_fraction,
+            )),
+            ("smotenc", AdaptiveSMOTENC(
+                categorical_columns=categorical_columns,
+                sampling_strategy=job.oversampling_strategy,
+                k_neighbors=job.smotenc_k_neighbors,
+                random_state=random_state,
+            )),
+        ])
+    steps.extend([
             ("preprocess", preprocessor),
+            *([] if job.encoder_architecture == "none" else [("autoencoder", _build_autoencoder(job, random_state, config_options=autoencoder_options))]),
             (
                 "correlation_filter",
                 CorrelationFilter(
@@ -834,7 +999,7 @@ def build_benchmark_pipeline(
                     strategy=job.feature_set.strategy,
                     max_features=job.feature_set.max_features,
                     estimator=base_estimator,
-                    task_type=job.target.task_type,
+                    task_type=("binary" if job.target.task_type == "conditional_binary" else job.target.task_type),
                     cv_splits=shap_rfecv.cv_splits,
                     step_fraction=shap_rfecv.step_fraction,
                     min_features_to_select=shap_rfecv.min_features_to_select,
@@ -847,8 +1012,15 @@ def build_benchmark_pipeline(
                 ),
             ),
             ("model", final_estimator),
-        ]
-    )
+        ])
+    if job.oversampling == "smotenc":
+        try:
+            from imblearn.pipeline import Pipeline as ImbalancedPipeline
+        except ImportError as error:
+            raise ImportError("SMOTENC runs require imbalanced-learn to be installed") from error
+        pipeline = ImbalancedPipeline(steps=steps)
+    else:
+        pipeline = Pipeline(steps=steps)
     return PipelineBuildResult(
         pipeline=pipeline,
         numeric_columns=numeric_columns,
@@ -887,10 +1059,12 @@ def build_preprocessor(
     scale: str,
     impute_numeric: str = "median",
     impute_categorical: str = "most_frequent",
+    max_feature_missing_fraction: float | None = None,
     qcut_numeric: str = "none",
     qcut_bins: int = 4,
     iqr_outlier_handling: str = "none",
     iqr_multiplier: float = 3.0,
+    add_missingness_mask: bool = False,
 ) -> BenchmarkPreprocessor:
     return BenchmarkPreprocessor(
         numeric_columns=numeric_columns,
@@ -899,14 +1073,55 @@ def build_preprocessor(
         scale=scale,
         impute_numeric=impute_numeric,
         impute_categorical=impute_categorical,
+        max_feature_missing_fraction=max_feature_missing_fraction,
         qcut_numeric=qcut_numeric,
         qcut_bins=qcut_bins,
         iqr_outlier_handling=iqr_outlier_handling,
         iqr_multiplier=iqr_multiplier,
+        add_missingness_mask=add_missingness_mask,
     )
 
 
-def infer_column_types(df: pd.DataFrame) -> tuple[List[str], List[str]]:
+def _build_autoencoder(job: BenchmarkJob, random_state: int, config_options: dict | None = None):
+    from .autoencoder import AutoencoderTransformer
+
+    options = config_options or {}
+    return AutoencoderTransformer(
+        architecture=job.encoder_architecture,
+        strategy=job.representation_strategy,
+        latent_dimension=job.latent_dimension,
+        hidden_dimensions=tuple(options.get("hidden_dimensions", [128, 64])),
+        corruption_rate=job.corruption_rate,
+        dropout=float(options.get("dropout", 0.0)),
+        learning_rate=float(options.get("learning_rate", 0.001)),
+        batch_size=options.get("batch_size", 128),
+        max_epochs=int(options.get("max_epochs", 150)),
+        early_stopping_patience=int(options.get("early_stopping_patience", 20)),
+        random_state=random_state,
+        mortality_loss_weight=job.mortality_loss_weight,
+        preserve_observed_values=bool(options.get("preserve_observed_values", True)),
+    )
+
+
+def infer_column_types(
+    df: pd.DataFrame,
+    categorical_columns: Sequence[str] | None = None,
+) -> tuple[List[str], List[str]]:
+    """Infer column groups, honoring explicit domain types from benchmark config.
+
+    CSV readers commonly parse binary and ordinal clinical fields as numeric.
+    Configured categorical columns therefore take precedence over pandas dtype.
+    Any selected columns not declared categorical retain dtype-based inference.
+    """
+    if categorical_columns is not None:
+        configured = set(categorical_columns)
+        categorical = [
+            col for col in df.columns
+            if col in configured or str(df[col].dtype) in {"object", "category", "bool"}
+        ]
+        categorical_set = set(categorical)
+        numeric = [col for col in df.columns if col not in categorical_set]
+        return numeric, categorical
     categorical = df.select_dtypes(include=["object", "category", "bool"]).columns
     numeric = [col for col in df.columns if col not in set(categorical)]
     return numeric, list(categorical)
@@ -919,7 +1134,34 @@ def _one_hot_encoder() -> OneHotEncoder:
         return OneHotEncoder(handle_unknown="ignore", sparse=False)
 
 
-def _simple_imputer(strategy: str) -> SimpleImputer:
+def _simple_imputer(strategy: str):
+    if strategy == "knn":
+        try:
+            return KNNImputer(n_neighbors=5, keep_empty_features=True)
+        except TypeError:
+            return KNNImputer(n_neighbors=5)
+    if strategy == "mice":
+        return IterativeImputer(
+            initial_strategy="median",
+            max_iter=10,
+            random_state=42,
+            keep_empty_features=True,
+        )
+    if strategy == "missforest":
+        return IterativeImputer(
+            estimator=RandomForestRegressor(
+                n_estimators=100,
+                max_features="sqrt",
+                min_samples_leaf=2,
+                n_jobs=1,
+                random_state=42,
+            ),
+            initial_strategy="median",
+            max_iter=10,
+            random_state=42,
+            skip_complete=True,
+            keep_empty_features=True,
+        )
     try:
         return SimpleImputer(strategy=strategy, keep_empty_features=True)
     except TypeError:

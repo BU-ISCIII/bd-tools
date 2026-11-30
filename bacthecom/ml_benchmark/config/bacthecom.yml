@@ -1,0 +1,463 @@
+# Canonical BACTHECOM benchmark configuration.
+# `data.input_csv` is the combined cohort table. Centro selection is applied
+# by the runner immediately after reading this CSV.
+data:
+  input_csv: /data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/ANALYSIS/01-PREPROCESS/20261126_bacthecom_v14/cohort/20261126_bacthecom_v14_filtered.csv
+  centro_column: centro
+  centro_filter: all
+  weight_column: null
+  # Explicit clinical types for the v8 cohort CSV. These numeric-coded binary
+  # flags and ordinal scores must stay categorical for preprocessing and SMOTENC.
+  categorical_columns:
+    - sexo
+    - mujer_gestante
+    - paciente_residencia
+    - infarto
+    - insuficiencia_cardiaca
+    - evp
+    - e_cerebrovascular
+    - demencia
+    - e_pulmonar_cronica
+    - ulcera_peptica
+    - colagenopatia
+    - hemiplejia
+    - erc
+    - neoplasia_tratamiento_activo
+    - neoplasia_solida_metastasica
+    - neoplasia_solida_no_metastasica
+    - linfoma
+    - leucemia
+    - sida
+    - hepatopatia_ligera
+    - hepatopatia_moderada_o_grave
+    - diabetes
+    - diabetes_sin_lesion_organo_diana
+    - diabetes_con_lesion_organo_diana
+    - inmunosupresion
+    - trasplante_organo_solido
+    - tph
+    - gran_quemado
+    - barthel_inf_90
+    - fiebre
+    - tos
+    - dificultad_respirar
+    - dolor_costal
+    - disuria
+    - polaquiuria
+    - tenesmo_vejiga
+    - tenesmo_ano_recto
+    - dolor_fosa_renal
+    - nauseas
+    - vomitos
+    - dolor_abdominal
+    - diarrea
+    - lesiones_piel
+    - lesiones_mucosas
+    - cefalea
+    - dolores_articulares
+    - foco__urinario
+    - foco__biliar
+    - foco__intraabdominal
+    - foco__cateter_venoso
+    - foco__pulmonar
+    - foco_other
+    - sepsis
+    - shock_septico
+    - somnolencia_estupor_coma
+    - hospit_ano_previo
+    - hospit_mes_previo
+    - hospit_ano_previo_uci
+    - cirugia_previa_sin_implante
+    - cirugia_previa_con_implante
+    - asistencia_sanitaria_prev
+    - hemodialisis_permanente
+    - dialisis_peritoneal
+    - cateter_venoso
+    - sonda_urinaria
+    - sonda_nasogastrica
+    - derivacion_ventriculoper
+    - valvula_prot_cardiaca
+    - portador_otros_disposit
+    - IRAs_nosocomial
+    - foco_controlable
+    - foco_controlado
+    - en_uci_antes_del_hemocultivo
+    - prev_antib_Penicilinas
+    - prev_antib_Cefalosporinas
+    - prev_antib_Carbapenemas
+    - prev_antib_Aminoglucosidos
+    - prev_antib_Quinolonas
+    - prev_antib_Glicopeptidos_lipopeptidos
+    - prev_antib_Macrolidos_lincosamidas
+    - prev_antib_Tetraciclinas
+    - prev_antib_Antifungicos
+    - prev_antib_Antituberculosos
+    - prev_antib_Otros_antibacterianos
+    - prev_antib_Otros_no_clasificados
+    - prev_antib_yes_no
+    - prev_antib_30d_yes_no
+    - infec_Ecoli
+    - infec_Klebsiella_p
+    - infec_Pseudomonas_a
+    - infec_Staphylococcus_a
+    - infec_Acinetobacter_b
+    - infec_Enterobacter
+    - infec_Otras_enterobacterias
+    - infec_Polimicrobiano
+    - infec_Other
+    - resistant_BLEE
+    - resistant_AMPC
+    - resistant_CARB
+    - resistant_MRSA
+    - multiresistant
+    - resistant_Other
+    - resistant_any
+    - prev_infec_Escherichia_coli
+    - prev_infec_Klebsiella_p
+    - prev_infec_Pseudomonas_a
+    - prev_infec_Staphylococcus_a
+    - prev_infec_Acinetobacter_b
+    - prev_infec_Enterobacter
+    - prev_infec_Other
+    - prev_resist_BLEE
+    - prev_resist_AMPC
+    - prev_resist_CARB
+    - prev_resist_MRSA
+    - prev_resist_MDR
+    - prev_resist_yes_no
+    - prev_infec_yes_no
+    - prev_infec_30d_yes_no
+    - prev_infec_90d_yes_no
+    - taquicardia
+    - taquipnea
+    - hipotension
+    - hipoxemia
+    - hipotermia_hipertermia
+    - foco_desconocido
+    - hepatopatia_yes_no
+    - indice_de_charlson
+    - escala_karnofsky
+    - qsofa
+  target_like_columns:
+    - mortalidad
+    - mortalidad_7_dias
+    - mortalidad_14_dias
+    - mortalidad_30_dias
+    # Regression outcomes: reserved from the predictor matrix even when a
+    # classification-only benchmark run does not select them as targets.
+    - duracion_hospitalizacion
+    - estancia_prolongada_7d
+    - estancia_prolongada_14d
+    - estancia_prolongada_30d
+output_dir: 01-output_ml_benchmark_cohort_missingness_imputation
+
+# Optional fold-fitted representation learning. The baseline is always present
+# as AE-0 (architecture=none), and the explicit variants below are added to the
+# normal job matrix when enabled. Encoders are fitted inside each training fold;
+# no pre-generated autoencoded CSV is used.
+# Autoencoder experiments are intentionally disabled for this benchmark.
+autoencoder:
+  enabled: false
+# Paired classification runs: original training data and SMOTENC.
+oversampling:
+  methods: [none]
+  sampling_strategy: auto
+  k_neighbors: 5
+
+split:
+  strategy: cross_validation
+  cv_splits: 4
+  test_size: 0.35
+  random_state: 42
+  stratify: true
+  evaluations: [stratified_pooled, leave_one_cohort_out]
+  cohort_column: centro
+
+row_filters:
+  cohort_filters: []
+  feature_na_filter:
+    enabled: false
+
+targets:
+  - {name: mortalidad_7_dias, type: binary, main_metric: average_precision}
+  - {name: mortalidad_14_dias, type: binary, main_metric: average_precision}
+  - {name: mortalidad_30_dias, type: binary, main_metric: average_precision}
+  # - {name: duracion_hospitalizacion, type: continuous, main_metric: mae}
+  # - {name: estancia_prolongada_14d, type: binary, main_metric: average_precision}
+  # - {name: estancia_prolonga_7d, type: binary, main_metric: average_precision}
+  # - {name: estancia_prolongada_30d, type: binary, main_metric: average_precision}
+
+feature_policies:
+  logistic: &logistic_policy
+    require_numeric: true
+    categorical_handling: one_hot
+    scale: standard
+    impute_numeric: median
+    impute_categorical: most_frequent
+    max_feature_missing_fraction: 0.80
+    qcut_numeric: none
+    iqr_outlier_handling: train_fit
+    iqr_multiplier: 5.0
+    correlation_filter: {enabled: true, threshold: 0.99, mode: report_then_drop}
+  logistic_calibrated:
+    <<: *logistic_policy
+    calibration: {enabled: true, method: sigmoid, cv: 3, ensemble: true}
+  elastic_net:
+    require_numeric: true
+    categorical_handling: one_hot
+    scale: standard
+    impute_numeric: median
+    impute_categorical: most_frequent
+    max_feature_missing_fraction: 0.80
+    qcut_numeric: none
+    iqr_outlier_handling: train_fit
+    iqr_multiplier: 5.0
+    correlation_filter: {enabled: true, threshold: 0.99, mode: report_then_drop}
+  neural_network: &neural_network
+    require_numeric: true
+    categorical_handling: one_hot
+    scale: standard
+    impute_numeric: median
+    impute_categorical: most_frequent
+    max_feature_missing_fraction: 0.80
+    qcut_numeric: none
+    iqr_outlier_handling: train_fit
+    iqr_multiplier: 5.0
+    correlation_filter: {enabled: true, threshold: 0.99, mode: report_then_drop}
+  neural_network_calibrated:
+    <<: *neural_network
+    calibration: {enabled: true, method: sigmoid, cv: 3, ensemble: true}
+  tree: &tree_policy
+    require_numeric: true
+    categorical_handling: one_hot
+    scale: none
+    impute_numeric: median
+    impute_categorical: most_frequent
+    max_feature_missing_fraction: 0.80
+    qcut_numeric: none
+    iqr_outlier_handling: train_fit
+    iqr_multiplier: 5.0
+    correlation_filter: {enabled: true, threshold: 0.99, mode: report_then_drop}
+  tree_calibrated:
+    <<: *tree_policy
+    calibration: {enabled: true, method: sigmoid, cv: 3, ensemble: true}
+  catboost: &catboost_policy
+    require_numeric: false
+    categorical_handling: native
+    scale: none
+    impute_numeric: median
+    impute_categorical: most_frequent
+    max_feature_missing_fraction: 0.80
+    qcut_numeric: none
+    iqr_outlier_handling: train_fit
+    iqr_multiplier: 5.0
+    correlation_filter: {enabled: true, threshold: 0.99, mode: report_then_drop}
+  catboost_calibrated:
+    <<: *catboost_policy
+    calibration: {enabled: true, method: sigmoid, cv: 3, ensemble: true}
+
+binary_predictors: &binary_predictors
+  - foco_controlable
+  - foco_controlado
+  - en_uci_antes_del_hemocultivo
+  - mujer_gestante
+  - paciente_residencia
+  - IRAs_nosocomial
+  - sexo
+  - infarto
+  - insuficiencia_cardiaca
+  - evp
+  - e_cerebrovascular
+  - demencia
+  - e_pulmonar_cronica
+  - ulcera_peptica
+  - colagenopatia
+  - hemiplejia
+  - erc
+  - neoplasia_tratamiento_activo
+  - neoplasia_solida_metastasica
+  - neoplasia_solida_no_metastasica
+  - linfoma
+  - leucemia
+  - sida
+  - hepatopatia_ligera
+  - hepatopatia_moderada_o_grave
+  - diabetes
+  - diabetes_sin_lesion_organo_diana
+  - diabetes_con_lesion_organo_diana
+  - inmunosupresion
+  - gran_quemado
+  - hepatopatia_yes_no
+  - hospit_ano_previo
+  - hospit_mes_previo
+  - hospit_ano_previo_uci
+  - cirugia_previa_sin_implante
+  - cirugia_previa_con_implante
+  - asistencia_sanitaria_prev
+  - hemodialisis_permanente
+  - dialisis_peritoneal
+  - cateter_venoso
+  - sonda_urinaria
+  - sonda_nasogastrica
+  - derivacion_ventriculoper
+  - valvula_prot_cardiaca
+  - portador_otros_disposit
+  - sepsis
+  - shock_septico
+  - somnolencia_estupor_coma
+  - barthel_inf_90
+  - fiebre
+  - tos
+  - dificultad_respirar
+  - dolor_costal
+  - disuria
+  - polaquiuria
+  - tenesmo_vejiga
+  - tenesmo_ano_recto
+  - dolor_fosa_renal
+  - nauseas
+  - vomitos
+  - dolor_abdominal
+  - diarrea
+  - lesiones_piel
+  - lesiones_mucosas
+  - cefalea
+  - dolores_articulares
+  - hipertermia
+  - hipotermia
+  - hipotension
+  - hipertension
+  - taquipnea
+  - taquicardia
+  - hipoxemia
+  - infec_Ecoli
+  - infec_Klebsiella_p
+  - infec_Pseudomonas_a
+  - infec_Staphylococcus_a
+  - infec_Acinetobacter_b
+  - infec_Enterobacter
+  - infec_Otras_enterobacterias
+  - infec_Polimicrobiano
+  - infec_Other
+  - resistant_BLEE
+  - resistant_AMPC
+  - resistant_CARB
+  - resistant_MRSA
+  - resistant_MDR
+  - multiresistant
+  - resistant_Other
+  - resistant_any
+  - had_resistance_prev
+  - prev_infec_30d_yes_no
+  - prev_infec_90d_yes_no
+  - prev_infec_Escherichia_coli
+  - prev_infec_Klebsiella_p
+  - prev_infec_Pseudomonas_a
+  - prev_infec_Staphylococcus_a
+  - prev_infec_Acinetobacter_b
+  - prev_infec_Enterobacter
+  - prev_infec_Other
+  - prev_infec_yes_no
+  - prev_resist_BLEE
+  - prev_resist_AMPC
+  - prev_resist_CARB
+  - prev_resist_MRSA
+  - prev_resist_MDR
+  - prev_resist_yes_no
+  - has_had_resistance
+  - prev_antib_Penicilinas
+  - prev_antib_Cefalosporinas
+  - prev_antib_Carbapenemas
+  - prev_antib_Aminoglucosidos
+  - prev_antib_Quinolonas
+  - prev_antib_Glicopeptidos_lipopeptidos
+  - prev_antib_Macrolidos_lincosamidas
+  - prev_antib_Tetraciclinas
+  - prev_antib_Antifungicos
+  - prev_antib_Antituberculosos
+  - prev_antib_Otros_antibacterianos
+  - prev_antib_Otros_no_clasificados
+  - prev_antib_yes_no
+  - prev_antib_30d_yes_no
+  - tph
+  - trasplante_organo_solido
+  - hipotermia_hipertermia
+  - prolonged_symptoms
+  - foco__urinario
+  - foco__biliar
+  - foco__intraabdominal
+  - foco__cateter_venoso
+  - foco__pulmonar
+  - foco_desconocido
+  - foco_other
+  - uci_admission
+  - general_admission
+  - urgencias_admission
+
+feature_groups:
+  predictor_type:
+    alternatives:
+      continuous:
+        include_patterns: ['*']
+        exclude: *binary_predictors
+      binary:
+        include: *binary_predictors
+
+feature_sets:
+  - name: all_features
+    strategy: none
+feature_selection:
+  cache_enabled: false
+tuning:
+  enabled: false
+compute:
+  default_n_jobs: 1
+  skip_existing: true
+slurm:
+  job_name: bacthecom_benchmark
+  cpus_per_task: 2
+  max_parallel_tasks: 8
+  mem: 32G
+  time: '06:00:00'
+
+matrix:
+  centro_filters: [all, HURS, HURyC, HUVH, HUVR]
+  missing_data_strategies:
+    - median
+    - knn
+    - mice
+    - missforest
+    - native_nan
+  # Drop predictors whose training-fold missingness exceeds each cutoff.
+  missingness_thresholds: [0.20, 0.50, 0.80]
+  missingness_indicators: [false]
+  algorithms:
+    - {name: dummy_prior, feature_policy: tree}
+    - {name: logistic, feature_policy: logistic}
+    - {name: random_forest, feature_policy: tree}
+    - {name: xgboost, feature_policy: tree}
+    - {name: lightgbm, feature_policy: tree}
+    - {name: catboost, feature_policy: catboost}
+    - {name: neural_network, feature_policy: neural_network}
+    - name: svm
+      feature_policy: logistic
+      target_types: [binary, multiclass, conditional_binary]
+
+  feature_views:
+    - name: continuous
+      include_patterns: []
+      exclude_columns: [hospital, centro, record_id, fecha_ingreso, fecha_hemocultivo]
+      groups: {predictor_type: continuous}
+    - name: all
+      include_patterns: ['*']
+      exclude_columns: [hospital, centro, record_id, fecha_ingreso, fecha_hemocultivo]
+    - name: binary
+      include_patterns: []
+      exclude_columns: [hospital, centro, record_id, fecha_ingreso, fecha_hemocultivo]
+      groups: {predictor_type: binary}
+    - name: qcut
+      description: Replace continuous predictors with four train-fitted quantile bins; binary predictors remain unchanged.
+      include_patterns: ['*']
+      exclude_columns: [hospital, centro, record_id, fecha_ingreso, fecha_hemocultivo]
+      qcut_numeric: replace
+      qcut_bins: 4

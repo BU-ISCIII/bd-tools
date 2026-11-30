@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from sklearn.dummy import DummyClassifier
+from sklearn.dummy import DummyClassifier, DummyRegressor
 
 from ..types import ModelSpec
 
 
 def _build_dummy(strategy: str, random_state: int = 42, **_kwargs):
+    if _kwargs.get("task_type") == "continuous":
+        return DummyRegressor(strategy="mean")
     return DummyClassifier(strategy=strategy, random_state=random_state)
 
 

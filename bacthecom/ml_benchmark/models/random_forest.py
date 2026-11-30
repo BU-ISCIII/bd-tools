@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 
 from ..types import ModelSpec
 
 
 def build_random_forest(random_state: int = 42, n_jobs: int = 1, **kwargs):
-    return RandomForestClassifier(
+    estimator_class = (RandomForestRegressor if kwargs.get("task_type") == "continuous"
+                       else RandomForestClassifier)
+    params = dict(
         n_estimators=kwargs.get("n_estimators", 500),
         max_depth=kwargs.get("max_depth"),
         min_samples_leaf=kwargs.get("min_samples_leaf", 1),
-        class_weight=kwargs.get("class_weight", "balanced_subsample"),
         random_state=random_state,
         n_jobs=n_jobs,
     )
+    if estimator_class is RandomForestClassifier:
+        params["class_weight"] = kwargs.get("class_weight", "balanced_subsample")
+    return estimator_class(**params)
 
 
 def suggest_random_forest_params(trial, task_type: str):

@@ -1,5 +1,35 @@
 # Predictive ML Benchmark
 
+The BACTHECOM setup and launch instructions are in
+`ANALYSIS/03-ML_BENCHMARK/README.md`. The MEPRAM paths in the examples below
+document the reusable package and are not the BACTHECOM configuration.
+
+The canonical BACTHECOM HPC configuration is
+[`config/bacthecom.yml`](config/bacthecom.yml). It uses one combined
+cohort CSV and supports `--input-csv` (also `--input_csv`) and `--hospital`
+overrides. Hospital filtering is applied immediately after reading the CSV;
+`--hospital all` keeps the full cohort. A single-hospital run skips
+leave-one-hospital-out evaluation, which requires at least two hospitals.
+
+Classification combinations run both without oversampling and with SMOTENC
+by default (`oversampling.methods: [none, smotenc]`). SMOTENC runs resample
+training folds only, after fold-local imputation and before encoding. Set the
+methods list to `[none]` to disable them. SMOTENC requires `imbalanced-learn`,
+at least two examples of every class in a training fold, and cannot be combined
+with an external per-row sample-weight column. Its neighbor count is reduced
+automatically when a fold's minority class has fewer than six examples.
+SMOTENC jobs export generated rows under `jobs/<job>/synthetic_episodes/` for
+the evaluation folds and final train/test fit. Each CSV includes generated
+feature values, target, source row indices and episode IDs, and the
+interpolation fraction between its two source episodes. Hyperparameter-search
+trial samples are not exported.
+
+`collect_results.py` reads job summaries into
+`results/reports/model_rankings.csv`; `plot_results.py` reads that report and
+generates hospital/target and method comparisons. Run `_03_collect_results.sh`
+before `_04_plot_results.sh` from the analysis directory; see its README for
+ranking definitions and output details.
+
 Reusable benchmark package for comparing predictive models across targets,
 model families, and feature-selection strategies.
 
@@ -23,12 +53,14 @@ This first slice establishes:
   binning, IQR handling, correlation filtering, SHAP-RFECV feature selection,
   and the estimator.
 - Cross-validation training and evaluation for dummy baselines, logistic
-  regression, CatBoost, and LightGBM.
+  regression, Elastic Net regression, multilayer perceptrons, random forest,
+  XGBoost, CatBoost, and LightGBM.
 - Slurm array helper output.
 - Slurm script rendering.
 - Resource limits based on `SLURM_CPUS_PER_TASK`.
-- Model registry stubs for dummy, logistic regression, random forest, CatBoost,
-  LightGBM, and XGBoost.
+- Model registry entries for dummy, logistic regression, Elastic Net
+  regression, multilayer perceptrons, random forest, CatBoost, LightGBM, and
+  XGBoost.
 - Homogeneous job output contract with `summary.json` and
   `diagnostics_manifest.json`.
 
@@ -122,6 +154,13 @@ Completed jobs write `summary.json`, `cv_results.csv`,
 `shap_rfecv_history.csv`, and `shap_rfecv_selected_features.csv` under
 `outputs/ml_benchmark/.../jobs/<job_slug>/`.
 
+`hospital_split_balance.csv` records realized patient-group and positive-case
+counts by hospital in the holdout and each validation fold. The
+`preprocessing_audit/` directory records train-fitted missingness, correlation,
+imputation and IQR decisions. Its row-level IQR table includes episode ID,
+original value, bounds and the resulting imputed/model-input value for training
+and held-out test rows. Missingness is listed by feature and partition.
+
 `summary.json` includes a `benchmark_audit` section with row counts, feature
 counts, target-like feature removal, feature-view filtering, imputation
 strategies, qcut-created variables, IQR outlier handling, categorical encoding,
@@ -132,6 +171,41 @@ The runner removes every configured target column from `X`. Additional
 target-like columns can be listed under `data.target_like_columns`; this is
 where culture, organism, and resistance outcomes that are not the active target
 should live.
+
+## Fold-fitted autoencoder variants
+
+The BACTHECOM configuration can optionally expand the normal job matrix with
+fold-fitted autoencoder representations. Set `autoencoder.enabled: true` and
+provide either an explicit `variants` list or the architecture/strategy search
+keys. The baseline is represented by `architecture: none`.
+
+Supported representations are `imputation`, `latent`, and `hybrid`. The current
+CPU implementation supports `standard`, `denoising`, `masked`, and
+`supervised` shared encoders. Encoders are fitted after the existing
+train-fitted clinical preprocessing and before correlation filtering,
+feature-selection, and model fitting. The benchmark therefore never uses a
+pre-generated autoencoded CSV to fit validation/test transformations.
+
+Example:
+
+```yaml
+autoencoder:
+  enabled: true
+  variants:
+    - {architecture: none}
+    - {architecture: standard, strategy: latent, latent_dimension: 16}
+    - {architecture: denoising, strategy: hybrid, latent_dimension: 16, corruption_rate: 0.10}
+    - {architecture: supervised, strategy: latent, latent_dimension: 16, mortality_loss_weight: 0.10}
+  hidden_dimensions: [128, 64]
+  max_epochs: 150
+  early_stopping_patience: 20
+```
+
+Encoder settings are included in job slugs, `job_matrix.csv`, `summary.json`,
+feature-selection cache keys, and the preprocessing audit. Encoder jobs use
+one-hot categorical preprocessing and preserve observed values for the
+imputation/hybrid strategies. SMOTENC is excluded from encoder combinations
+because it would erase the original missingness mask before encoding.
 
 ## Aggregate Reports
 
@@ -400,6 +474,12 @@ own study and cached best-parameter file. Tuning is fitted and scored only
 inside the training subset created after the outer held-out test split. The
 held-out test set is evaluated once after tuning selects the final parameters.
 
+For numeric-coded categorical predictors, declare their names under
+`data.categorical_columns`. These declarations override dtype-based inference
+for preprocessing and SMOTENC; remaining numeric columns are inferred from the
+loaded data, and text/category/bool columns remain categorical by dtype. The
+BACTHECOM v8 config lists its binary flags and ordinal clinical scores there.
+
 ```yaml
 tuning:
   enabled: false
@@ -418,7 +498,8 @@ tuning:
 
 If `metric` is empty, tuning uses the target `main_metric`, falling back to
 `roc_auc` for binary targets and `f1_macro` otherwise. `direction: auto`
-minimizes `log_loss` and maximizes other metrics. With `reuse_existing: true`,
+minimizes loss metrics such as `log_loss`, `mae`, `mse` and `rmse`, and maximizes
+metrics where higher values are better. With `reuse_existing: true`,
 the runner reuses `best_params.json` when present; otherwise it resumes or
 creates the job's SQLite Optuna study.
 

@@ -18,13 +18,21 @@ from sklearn.metrics import (
     classification_report,
     f1_score,
     log_loss,
+    mean_absolute_error,
+    mean_squared_error,
     precision_score,
+    r2_score,
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
+from sklearn.model_selection import (
+    GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold, train_test_split,
+)
+from bacthecom.modelling.thresholds import binary_metrics, select_thresholds
+from bacthecom.modelling.preprocessing_audit import save_preprocessing_audit
 
 from .feature_views import resolve_feature_view
+from .pipeline import infer_column_types
 from .reporting import job_output_dir, write_diagnostics_manifest, write_job_summary
 from .resources import configure_resources
 from .types import BenchmarkConfig, BenchmarkJob, DiagnosticResult, PipelineBuildResult
@@ -34,6 +42,10 @@ SUPPORTED_TRAINING_MODELS = {
     "dummy_uniform",
     "dummy_stratified",
     "dummy_prior",
+    "random_forest",
+    "random_forest_calibrated",
+    "xgboost",
+    "xgboost_calibrated",
     "logistic",
     "logistic_calibrated",
     "logistic_qcut_only",
@@ -42,7 +54,16 @@ SUPPORTED_TRAINING_MODELS = {
     "lightgbm",
     "lightgbm_calibrated",
     "lightgbm_qcut_only",
+    "elastic_net_regression",
+    "neural_network",
+    "neural_network_calibrated",
+    "svm",
+    "svm_calibrated",
 }
+
+
+def _model_task_type(job: BenchmarkJob) -> str:
+    return "binary" if job.target.task_type == "conditional_binary" else job.target.task_type
 
 
 def get_output_dir(config: BenchmarkConfig) -> Path:
@@ -63,6 +84,11 @@ def _feature_selection_cache_key(job: BenchmarkJob) -> str:
             job.feature_policy.name,
             job.feature_view.name,
             "shap_rfecv",
+            job.encoder_architecture,
+            job.representation_strategy,
+            str(job.latent_dimension),
+            str(job.corruption_rate),
+            str(job.missingness_mask),
         ]
     )
 
@@ -129,13 +155,17 @@ def build_pipeline_contract(
     if job.model_name not in registry:
         raise ValueError(f"Unknown model '{job.model_name}'.")
     feature_frame = _apply_policy_drops(feature_frame, job)
-    numeric_columns, categorical_columns = infer_column_types(feature_frame)
+    numeric_columns, categorical_columns = infer_column_types(
+        feature_frame,
+        config.raw.get("data", {}).get("categorical_columns"),
+    )
     shap_rfecv = config.feature_selection.shap_rfecv
     return build_benchmark_pipeline(
         job=job,
         model_spec=registry[job.model_name],
         numeric_columns=numeric_columns,
         categorical_columns=categorical_columns,
+        max_feature_missing_fraction=job.feature_policy.max_feature_missing_fraction,
         random_state=config.split.random_state,
         n_jobs=configure_resources(
             int(config.raw.get("compute", {}).get("default_n_jobs", 1))
@@ -152,6 +182,7 @@ def build_pipeline_contract(
             else None
         ),
         feature_selection_cache_key=_feature_selection_cache_key(job),
+        autoencoder_options=config.raw.get("autoencoder", {}),
     )
 
 
@@ -174,7 +205,9 @@ def _tune_hyperparameters(
     split_data: Dict[str, Any],
 ) -> Dict[str, Any]:
     tuning = config.tuning
-    output_dir = job_output_dir(get_output_dir(config), job)
+    output_dir = job_output_dir(
+        get_output_dir(config), job, config.raw.get("job_context")
+    )
     base_result = {
         "best_params": {},
         "files": [],
@@ -203,7 +236,8 @@ def _tune_hyperparameters(
     best_params_path = output_dir / "best_params.json"
     trials_path = output_dir / "tuning_trials.csv"
     study_path = output_dir / "optuna_study.db"
-    legacy_study_path = get_output_dir(config) / "optuna_studies" / f"{job.slug}.db"
+    study_name = config.raw.get("job_context", {}).get("job_slug", job.slug)
+    legacy_study_path = get_output_dir(config) / "optuna_studies" / f"{study_name}.db"
     if legacy_study_path.exists() and not study_path.exists():
         shutil.copy2(legacy_study_path, study_path)
     report_paths = _optuna_report_paths(output_dir)
@@ -223,7 +257,7 @@ def _tune_hyperparameters(
         report_status = {}
         if study_path.exists():
             study = optuna.load_study(
-                study_name=job.slug,
+                study_name=study_name,
                 storage=f"sqlite:///{study_path}",
             )
             report_files, report_status = _write_optuna_html_reports(
@@ -255,7 +289,7 @@ def _tune_hyperparameters(
 
     storage = f"sqlite:///{study_path}" if tuning.storage == "sqlite" else None
     study = optuna.create_study(
-        study_name=job.slug,
+        study_name=study_name,
         direction=direction,
         storage=storage,
         load_if_exists=True,
@@ -266,7 +300,7 @@ def _tune_hyperparameters(
     remaining_trials = max(0, tuning.n_trials - len(completed_trials))
 
     def objective(trial):
-        params = model_spec.suggest_params(trial, job.target.task_type)
+        params = model_spec.suggest_params(trial, _model_task_type(job))
         pipeline = build_pipeline_contract(config, job, prepared["X"], params).pipeline
         return _tuning_cv_score(
             config=config,
@@ -274,6 +308,8 @@ def _tune_hyperparameters(
             pipeline=pipeline,
             X=split_data["X_train"],
             y=split_data["y_train"],
+            cohort_values=split_data.get("cohort_train"),
+            groups=split_data.get("groups_train"),
             sample_weight=split_data["sample_weight_train"],
             metric=metric,
         )
@@ -371,13 +407,17 @@ def _tuning_metric(config: BenchmarkConfig, job: BenchmarkJob) -> str:
         return config.tuning.metric
     if job.target.main_metric:
         return job.target.main_metric
-    return "roc_auc" if job.target.task_type == "binary" else "f1_macro"
+    return "roc_auc" if _model_task_type(job) == "binary" else "f1_macro"
 
 
 def _tuning_direction(config: BenchmarkConfig, metric: str) -> str:
     if config.tuning.direction in {"maximize", "minimize"}:
         return config.tuning.direction
-    return "minimize" if metric == "log_loss" else "maximize"
+    lower_is_better = {
+        "log_loss", "mae", "mean_absolute_error", "mse", "rmse",
+        "root_mean_squared_error",
+    }
+    return "minimize" if metric in lower_is_better else "maximize"
 
 
 def _tuning_cv_score(
@@ -387,12 +427,23 @@ def _tuning_cv_score(
     pipeline,
     X: pd.DataFrame,
     y: pd.Series,
+    cohort_values: pd.Series | None,
+    groups: pd.Series | None,
     sample_weight: pd.Series | None,
     metric: str,
 ) -> float:
-    splitter = _build_splitter(config, y, cv_splits=config.tuning.cv_splits)
+    splitter = _build_splitter(
+        config,
+        y,
+        cohort_values=cohort_values,
+        cv_splits=config.tuning.cv_splits,
+        task_type=_model_task_type(job),
+        groups=groups,
+    )
     scores = []
-    for train_idx, validation_idx in splitter.split(X, y):
+    strata = _joint_strata(y, cohort_values, _model_task_type(job))
+    split_iter = splitter.split(X, strata, groups) if groups is not None else splitter.split(X, strata)
+    for train_idx, validation_idx in split_iter:
         estimator = clone(pipeline)
         fit_params = {}
         if sample_weight is not None:
@@ -402,13 +453,17 @@ def _tuning_cv_score(
         y_pred = pd.Series(
             np.asarray(estimator.predict(X.iloc[validation_idx])).ravel()
         ).reset_index(drop=True)
-        proba = _predict_proba(estimator, X.iloc[validation_idx])
+        proba = (
+            _predict_proba(estimator, X.iloc[validation_idx])
+            if _model_task_type(job) != "continuous"
+            else None
+        )
         metrics = _aggregate_metrics(
             y_true=y_true,
             y_pred=y_pred,
             proba=proba,
             classes=_estimator_classes(estimator),
-            task_type=job.target.task_type,
+            task_type=_model_task_type(job),
             positive_label=job.target.positive_label,
         )
         if metric not in metrics:
@@ -423,7 +478,10 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
     resources = configure_resources(
         int(config.raw.get("compute", {}).get("default_n_jobs", 1))
     )
-    output_dir = job_output_dir(get_output_dir(config), job)
+    output_dir = job_output_dir(
+        get_output_dir(config), job, config.raw.get("job_context")
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
     if dry_run:
         diagnostics = [
             DiagnosticResult(
@@ -448,7 +506,7 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
                 name="training",
                 status="not_implemented",
                 message=(
-                    "Training is currently implemented for dummy, logistic, "
+                    "Training is currently implemented for dummy, logistic, SVM, Elastic Net, neural network, "
                     f"CatBoost, and LightGBM jobs only. Received model='{job.model_name}'."
                 ),
             )
@@ -468,7 +526,37 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
         }
 
     prepared = _prepare_job_data(config, job)
-    split_data = _split_train_test(config, prepared)
+    if job.oversampling == "smotenc" and job.model_name.startswith("dummy"):
+        message = "SMOTENC is not applicable to dummy baseline models."
+        diagnostics = [DiagnosticResult(name="oversampling", status="not_applicable", message=message)]
+        write_diagnostics_manifest(output_dir, diagnostics)
+        write_job_summary(output_dir, job=job, status="not_applicable",
+                          resources=resources, diagnostic_results=diagnostics)
+        return {"job": job.slug, "status": "not_applicable", "output_dir": str(output_dir)}
+    if job.oversampling == "smotenc" and prepared["sample_weight"] is not None:
+        raise ValueError("SMOTENC runs cannot be combined with a configured sample-weight column")
+    if job.oversampling == "smotenc":
+        _, categorical_columns = infer_column_types(
+            prepared["X"],
+            config.raw.get("data", {}).get("categorical_columns"),
+        )
+        if not categorical_columns:
+            message = "SMOTENC requires at least one categorical predictor in this job's selected feature view."
+            diagnostics = [DiagnosticResult(
+                name="oversampling", status="not_applicable", message=message,
+                metadata={
+                    "numeric_columns": len(infer_column_types(
+                        prepared["X"], config.raw.get("data", {}).get("categorical_columns")
+                    )[0]),
+                    "categorical_columns": 0,
+                    "selected_features": list(prepared["X"].columns),
+                },
+            )]
+            write_diagnostics_manifest(output_dir, diagnostics)
+            write_job_summary(output_dir, job=job, status="not_applicable",
+                              resources=resources, diagnostic_results=diagnostics)
+            return {"job": job.slug, "status": "not_applicable", "output_dir": str(output_dir)}
+    split_data = _split_train_test(config, prepared, _model_task_type(job))
     tuning_result = _tune_hyperparameters(config, job, prepared, split_data)
     build_result = build_pipeline_contract(
         config,
@@ -482,16 +570,43 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
         pipeline=build_result.pipeline,
         X=split_data["X_train"],
         y=split_data["y_train"],
+        cohort_values=split_data.get("cohort_train"),
+        patient_groups=split_data.get("groups_train"),
         sample_weight=split_data["sample_weight_train"],
+        synthetic_output_dir=output_dir / "synthetic_episodes" / "cross_validation",
+        episode_identifiers=prepared["episode_identifiers"],
     )
     validation_metrics = _aggregate_metrics(
         y_true=predictions["y_true"],
         y_pred=predictions["y_pred"],
         proba=_prediction_probabilities(predictions),
         classes=split_data["classes"],
-        task_type=job.target.task_type,
+        task_type=_model_task_type(job),
         positive_label=job.target.positive_label,
     )
+    threshold_report = None
+    if _model_task_type(job) == "binary" and set(split_data["classes"]) == {0, 1}:
+        positive_label = 1 if job.target.positive_label is None else job.target.positive_label
+        score_column = _probability_column_for_label(predictions.columns, positive_label)
+        if score_column is None:
+            raise ValueError(
+                f"Validation predictions are missing positive-class scores for label {positive_label!r}"
+            )
+        requested_recall = float(config.raw.get("threshold_selection", {}).get("target_recall", 0.80))
+        selected = select_thresholds(
+            predictions["y_true"].to_numpy(), predictions[score_column].to_numpy(),
+            target_recall=requested_recall,
+        )
+        threshold_report = {
+            "schema_version": 1,
+            "threshold_source": "training_subset_grouped_cv_predictions",
+            "independent_performance_estimate": False,
+            "test_set_used_for_selection": False,
+            "youden": selected["youden"],
+            "optimal_f1": selected["optimal_f1"],
+            "target_recall": selected["target_recall"],
+            "requested_recall": requested_recall,
+        }
     test_metrics, test_predictions, final_estimator = _fit_and_evaluate_test(
         job=job,
         pipeline=build_result.pipeline,
@@ -500,19 +615,89 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
         X_test=split_data["X_test"],
         y_test=split_data["y_test"],
         sample_weight_train=split_data["sample_weight_train"],
+        synthetic_output_path=output_dir / "synthetic_episodes" / "test_training_fit.csv",
+        episode_identifiers=prepared["episode_identifiers"],
     )
+    if threshold_report is not None:
+        positive_label = 1 if job.target.positive_label is None else job.target.positive_label
+        score_column = _probability_column_for_label(test_predictions.columns, positive_label)
+        if score_column is None:
+            raise ValueError(f"Test predictions are missing positive-class scores for label {positive_label!r}")
+        score = test_predictions[score_column].to_numpy()
+        test_predictions["threshold_fixed"] = 0.5
+        test_predictions["prediction_label"] = (score >= 0.5).astype(int)
+        test_metrics["fixed_0_5"] = binary_metrics(test_predictions["y_true"], score, 0.5)
+        for name in ("youden", "optimal_f1", "target_recall"):
+            cutoff = float(threshold_report[name]["threshold"])
+            test_predictions[f"threshold_{name}"] = cutoff
+            test_predictions[f"prediction_label_{name}"] = (score >= cutoff).astype(int)
+            test_metrics[name] = binary_metrics(test_predictions["y_true"], score, cutoff)
+        (output_dir / "thresholds.json").write_text(
+            json.dumps(threshold_report, indent=2), encoding="utf-8"
+        )
     metrics = {
         "validation_cv": validation_metrics,
         "test": test_metrics,
     }
 
+    evaluation_files = []
+    cohort_values = prepared.get("cohort_values")
+    leave_one_cohort_status = "not_requested"
     output_dir.mkdir(parents=True, exist_ok=True)
+    if "leave_one_cohort_out" in config.split.evaluations:
+        if cohort_values is None:
+            leave_one_cohort_status = "skipped_cohort_column_missing"
+        elif cohort_values.nunique(dropna=True) < 2:
+            leave_one_cohort_status = "skipped_fewer_than_two_hospitals"
+        else:
+            leave_one_cohort_status = "completed"
+            cohort_train = cohort_values.loc[split_data["X_train"].index]
+            patient_groups_train = split_data.get("groups_train")
+            loco_results, loco_predictions = _cross_validate_job(
+                config=config,
+                job=job,
+                pipeline=build_result.pipeline,
+                X=split_data["X_train"],
+                y=split_data["y_train"],
+                sample_weight=split_data["sample_weight_train"],
+                strategy="leave_one_cohort_out",
+                groups=cohort_train,
+                patient_groups=patient_groups_train,
+                synthetic_output_dir=output_dir / "synthetic_episodes" / "leave_one_cohort_out",
+                episode_identifiers=prepared["episode_identifiers"],
+            )
+            metrics["validation_leave_one_cohort_out"] = _aggregate_metrics(
+                y_true=loco_predictions["y_true"],
+                y_pred=loco_predictions["y_pred"],
+                proba=_prediction_probabilities(loco_predictions),
+                classes=split_data["classes"],
+                task_type=_model_task_type(job),
+                positive_label=job.target.positive_label,
+            )
+            loco_results.to_csv(output_dir / "leave_one_cohort_out_results.csv", index=False)
+            from bacthecom.episode_identity import attach_episode_ids
+            loco_predictions = attach_episode_ids(loco_predictions, prepared["episode_identifiers"])
+            loco_predictions.to_csv(output_dir / "leave_one_cohort_out_predictions.csv", index=False)
+            evaluation_files.extend(["leave_one_cohort_out_results.csv", "leave_one_cohort_out_predictions.csv"])
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    hospital_balance_path = output_dir / "hospital_split_balance.csv"
+    _write_hospital_split_balance(
+        hospital_balance_path, prepared, split_data, predictions, job
+    )
     legacy_predictions = output_dir / "predictions.csv"
     if legacy_predictions.exists():
         legacy_predictions.unlink()
     cv_results.to_csv(output_dir / "cv_results.csv", index=False)
+    from bacthecom.episode_identity import attach_episode_ids
+    predictions = attach_episode_ids(predictions, prepared["episode_identifiers"])
+    test_predictions = attach_episode_ids(test_predictions, prepared["episode_identifiers"])
     predictions.to_csv(output_dir / "validation_predictions.csv", index=False)
     test_predictions.to_csv(output_dir / "test_predictions.csv", index=False)
+    if "stratified_pooled" in config.split.evaluations:
+        cv_results.to_csv(output_dir / "stratified_pooled_results.csv", index=False)
+        predictions.to_csv(output_dir / "stratified_pooled_predictions.csv", index=False)
+        evaluation_files.extend(["stratified_pooled_results.csv", "stratified_pooled_predictions.csv"])
     audit = _build_and_write_audit(
         output_dir=output_dir,
         prepared=prepared,
@@ -531,6 +716,7 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
                 "cv_results.csv",
                 "validation_predictions.csv",
                 "test_predictions.csv",
+                *evaluation_files,
                 "final_features.csv",
                 "imputation_report.csv",
                 "correlation_matrix.csv",
@@ -538,7 +724,22 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
                 "shap_rfecv_history.csv",
                 "shap_rfecv_selected_features.csv",
                 "feature_filtering_audit.csv",
+                "hospital_split_balance.csv",
+                *[
+                    str(path.relative_to(output_dir))
+                    for path in sorted((output_dir / "synthetic_episodes").rglob("*.csv"))
+                ],
+                "preprocessing_audit/audit.json",
+                "preprocessing_audit/missingness_by_feature.csv",
+                "preprocessing_audit/missingness_by_partition.csv",
+                "preprocessing_audit/correlation_matrix.csv",
+                "preprocessing_audit/correlation_pairs.csv",
+                "preprocessing_audit/correlated_features_dropped.csv",
+                "preprocessing_audit/iqr_outlier_summary.csv",
+                "preprocessing_audit/iqr_outlier_values.csv",
+                "preprocessing_audit/imputation_values.csv",
                 *tuning_result["files"],
+                *(["thresholds.json"] if threshold_report is not None else []),
                 *([str(cache_index_path)] if cache_index_path is not None else []),
             ],
             message=(
@@ -549,12 +750,24 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
             ),
             metadata={
                 "pipeline_notes": build_result.notes,
+                "synthetic_episode_exports": (
+                    "Evaluation-fold and final train/test fit episodes are exported; tuning-trial samples are not."
+                    if job.oversampling == "smotenc" else None
+                ),
                 "numeric_columns": len(build_result.numeric_columns),
                 "categorical_columns": len(build_result.categorical_columns),
                 "feature_view_selected_columns": len(prepared["feature_columns"]),
                 "dropped_missing_target_rows": prepared["dropped_missing_target_rows"],
+                "input_rows_before_hospital_filter": prepared["input_rows_before_hospital_filter"],
+                "hospital_filter": prepared["hospital_filter"],
+                "rows_after_hospital_filter": prepared["rows_after_hospital_filter"],
                 "train_rows": len(split_data["X_train"]),
                 "test_rows": len(split_data["X_test"]),
+                "group_column": split_data.get("group_column"),
+                "train_patient_groups": split_data.get("train_groups"),
+                "test_patient_groups": split_data.get("test_groups"),
+                "actual_test_fraction": len(split_data["X_test"]) / len(prepared["X"]),
+                "threshold_selection": threshold_report,
                 "audit_files": audit["files"],
                 "tuning": tuning_result["summary"],
                 "feature_selection_cache_index": (
@@ -574,9 +787,21 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
         metrics=metrics,
         diagnostic_results=diagnostics,
         extra={
+            "job_context": config.raw.get("job_context", {}),
+            "input_csv": str(config.raw.get("data", {}).get("input_csv", config.raw.get("data", {}).get("path", ""))),
+            "hospital_filter": prepared["hospital_filter"],
+            "hospital_filter_column": prepared["hospital_column"],
+            "input_rows_before_hospital_filter": prepared["input_rows_before_hospital_filter"],
+            "rows_after_hospital_filter": prepared["rows_after_hospital_filter"],
+            "leave_one_cohort_out_status": leave_one_cohort_status,
             "n_rows": len(prepared["X"]),
             "train_rows": len(split_data["X_train"]),
             "test_rows": len(split_data["X_test"]),
+            "group_column": split_data.get("group_column"),
+            "train_patient_groups": split_data.get("train_groups"),
+            "test_patient_groups": split_data.get("test_groups"),
+            "actual_test_fraction": len(split_data["X_test"]) / len(prepared["X"]),
+            "threshold_selection": threshold_report,
             "n_features": prepared["X"].shape[1],
             "classes": [str(value) for value in prepared["classes"]],
             "main_metric": job.target.main_metric,
@@ -597,6 +822,11 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
                 ].excluded_by_group,
             },
             "benchmark_audit": audit["summary"],
+            "evaluation_comparison": _evaluation_comparison(
+                job.target.main_metric,
+                metrics.get("validation_cv", {}),
+                metrics.get("validation_leave_one_cohort_out", {}),
+            ),
         },
     )
     return {
@@ -608,20 +838,51 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
 
 
 def _split_train_test(
-    config: BenchmarkConfig, prepared: Dict[str, Any]
+    config: BenchmarkConfig, prepared: Dict[str, Any], task_type: str
 ) -> Dict[str, Any]:
     X = prepared["X"]
     y = prepared["y"]
     sample_weight = prepared["sample_weight"]
     indices = np.arange(len(X))
-    stratify = y if config.split.stratify and y.value_counts().min() >= 2 else None
-    train_idx, test_idx = train_test_split(
-        indices,
-        test_size=config.split.test_size,
-        random_state=config.split.random_state,
-        shuffle=True,
-        stratify=stratify,
+    cohorts = prepared.get("cohort_values")
+    patient_groups = prepared.get("patient_groups")
+    strata = (
+        _joint_strata(y, cohorts, task_type)
+        if config.split.stratify else None
     )
+    if patient_groups is not None:
+        # Use a held-out fold of patient-disjoint, target-by-hospital
+        # stratified folds. Its fraction approximates test_size because groups
+        # cannot be split across partitions.
+        n_splits = max(2, min(10, int(round(1.0 / config.split.test_size))))
+        splitter = _build_splitter(
+            config, y, cv_splits=n_splits, task_type=task_type,
+            cohort_values=cohorts, groups=patient_groups,
+        )
+        split_iter = (
+            splitter.split(X, strata, patient_groups)
+            if strata is not None else splitter.split(X, groups=patient_groups)
+        )
+        candidates = list(split_iter)
+        if not candidates:
+            raise ValueError("Could not create a patient-grouped train/test split")
+        train_idx, test_idx = min(
+            candidates,
+            key=lambda pair: abs(len(pair[1]) / len(X) - config.split.test_size),
+        )
+    else:
+        try:
+            train_idx, test_idx = train_test_split(
+                indices,
+                test_size=config.split.test_size,
+                random_state=config.split.random_state,
+                shuffle=True,
+                stratify=strata,
+            )
+        except ValueError as exc:
+            if strata is not None:
+                raise ValueError(f"Cannot create target-by-hospital stratified train/test split: {exc}") from exc
+            raise
     train_idx = np.sort(train_idx)
     test_idx = np.sort(test_idx)
     sample_weight_train = (
@@ -633,6 +894,13 @@ def _split_train_test(
         "X_test": X.iloc[test_idx],
         "y_train": y.iloc[train_idx],
         "y_test": y.iloc[test_idx],
+        "cohort_train": None if cohorts is None else cohorts.iloc[train_idx],
+        "cohort_test": None if cohorts is None else cohorts.iloc[test_idx],
+        "groups_train": None if patient_groups is None else patient_groups.iloc[train_idx],
+        "groups_test": None if patient_groups is None else patient_groups.iloc[test_idx],
+        "group_column": prepared.get("group_column") if patient_groups is not None else None,
+        "train_groups": None if patient_groups is None else int(patient_groups.iloc[train_idx].nunique()),
+        "test_groups": None if patient_groups is None else int(patient_groups.iloc[test_idx].nunique()),
         "sample_weight_train": sample_weight_train,
         "sample_weight_test": sample_weight_test,
         "classes": sorted(pd.Series(y.iloc[train_idx]).dropna().unique().tolist(), key=str),
@@ -640,28 +908,70 @@ def _split_train_test(
 
 
 def _prepare_job_data(config: BenchmarkConfig, job: BenchmarkJob) -> Dict[str, Any]:
-    data_path = Path(config.raw.get("data", {}).get("path", ""))
-    if not data_path:
-        raise ValueError("Benchmark config must define data.path.")
+    data_config = config.raw.get("data", {})
+    data_path = Path(data_config.get("input_csv") or data_config.get("path") or "")
+    if str(data_path) in {"", "."}:
+        raise ValueError("Benchmark config must define data.input_csv.")
     if not data_path.is_absolute():
-        data_path = config.path.parent / data_path
-        if not data_path.exists():
-            data_path = Path(config.raw.get("data", {}).get("path", ""))
-    df = pd.read_csv(data_path)
+        config_relative_path = config.path.parent / data_path
+        if config_relative_path.exists():
+            data_path = config_relative_path
+    from bacthecom.episode_identity import add_episode_id
+    df = pd.read_csv(data_path, dtype={"record_id": str, "episode_id": str}, low_memory=False)
+    # Preprocessing SQLite exports retain the source ``centro`` code, while the
+    # benchmark identity contract uses the short hospital label. Derive the
+    # canonical label before constructing episode_id or applying centre filters.
+    if "hospital" not in df.columns and "centro" in df.columns:
+        centro_to_hospital = {
+            "hurs": "rs", "huryc": "ryc", "husc": "sc", "h set": "sc",
+            "h u v h": "vh", "huvh": "vh", "huvr": "vr",
+        }
+        centro_values = df["centro"].astype("string").str.strip().str.casefold()
+        df["hospital"] = centro_values.map(centro_to_hospital).fillna(centro_values)
+    # Reusable generic benchmark inputs need not have cohort identity columns.
+    if "record_id" in df or "episode_id" in df:
+        df = add_episode_id(df, required=True)
+    rows_before_hospital_filter = len(df)
+    hospital_column = data_config.get("hospital_column") or ("hospital" if "hospital" in df.columns else data_config.get("centro_column", config.split.cohort_column))
+    hospital_filter = str(data_config.get("hospital_filter") or "all").strip()
+    if hospital_filter.casefold() != "all":
+        if hospital_column not in df.columns:
+            raise ValueError(
+                f"Cannot filter hospital '{hospital_filter}': column "
+                f"'{hospital_column}' is missing from {data_path}."
+            )
+        hospital_mask = (
+            df[hospital_column].astype("string").str.strip().str.casefold()
+            == hospital_filter.casefold()
+        ).fillna(False)
+        df = df.loc[hospital_mask].copy()
+        if df.empty:
+            raise ValueError(
+                f"Hospital filter '{hospital_filter}' selected no rows from "
+                f"column '{hospital_column}' in {data_path}."
+            )
+    rows_after_hospital_filter = len(df)
     original_rows = len(df)
     original_columns = list(df.columns)
 
     target_columns = _target_columns(config, job)
-    target_column = target_columns[0]
-    missing_targets = df[target_column].isna()
-    dropped_missing_target_rows = int(missing_targets.sum())
-    if dropped_missing_target_rows:
-        df = df.loc[~missing_targets].copy()
+    if job.target.task_type == "conditional_binary":
+        early_column, late_column = target_columns
+        eligible = df[late_column].eq(1) & df[early_column].notna()
+        dropped_missing_target_rows = int((~eligible).sum())
+        df = df.loc[eligible].copy()
+        y = df[early_column]
+    else:
+        target_column = target_columns[0]
+        missing_targets = df[target_column].isna()
+        dropped_missing_target_rows = int(missing_targets.sum())
+        if dropped_missing_target_rows:
+            df = df.loc[~missing_targets].copy()
+        y = df[target_column]
 
     df, cohort_filter_report = _apply_cohort_row_filters(df, config)
 
-    y = df[target_column]
-    reserved_columns = set(_all_target_columns(config))
+    reserved_columns = set(_all_target_columns(config)) | {"episode_id", "record_id", "hospital", "centro"}
     reserved_columns.update(target_columns)
     weight_column = config.raw.get("data", {}).get("weight_column")
     sample_weight = None
@@ -689,15 +999,37 @@ def _prepare_job_data(config: BenchmarkConfig, job: BenchmarkJob) -> Dict[str, A
             f"'{job.slug}'."
         )
 
+    cohort_values = df.loc[X.index, hospital_column].copy() if hospital_column in df.columns else None
+    group_column = config.split.group_column
+    patient_groups = None
+    if group_column:
+        if group_column not in df.columns:
+            raise ValueError(f"Configured split group column {group_column!r} is missing from {data_path}")
+        group_values = df.loc[X.index, group_column]
+        if group_values.isna().any():
+            raise ValueError(f"Missing identifiers in split group column {group_column!r}")
+        patient_groups = pd.Series(
+            pd.factorize(group_values.astype("string"))[0],
+            index=X.index,
+            name=group_column,
+        )
     return {
         "X": X,
+        "episode_identifiers": df[["episode_id"]] if "episode_id" in df else pd.DataFrame(index=df.index),
         "y": y,
+        "cohort_values": cohort_values,
+        "patient_groups": patient_groups,
+        "group_column": group_column if patient_groups is not None else None,
         "sample_weight": sample_weight,
         "classes": sorted(pd.Series(y).dropna().unique().tolist(), key=str),
         "feature_columns": feature_columns,
         "feature_view_resolution": resolution,
         "dropped_missing_target_rows": dropped_missing_target_rows,
         "original_rows": original_rows,
+        "input_rows_before_hospital_filter": rows_before_hospital_filter,
+        "rows_after_hospital_filter": rows_after_hospital_filter,
+        "hospital_filter": hospital_filter,
+        "hospital_column": hospital_column,
         "original_features": len(original_columns),
         "original_columns": original_columns,
         "rows_after_target_na_drop": original_rows - dropped_missing_target_rows,
@@ -887,6 +1219,10 @@ def _target_columns(config: BenchmarkConfig, job: BenchmarkJob) -> list[str]:
         raise ValueError(
             f"Target '{job.target.name}' references missing columns: {missing}"
         )
+    if job.target.task_type == "conditional_binary":
+        if len(columns) != 2:
+            raise ValueError("conditional_binary targets require [early, late] columns.")
+        return columns
     if len(columns) != 1:
         raise NotImplementedError(
             "This benchmark runner currently supports one target column per job."
@@ -903,7 +1239,10 @@ def _all_target_columns(config: BenchmarkConfig) -> list[str]:
 
 
 def _data_columns(config: BenchmarkConfig) -> list[str]:
-    data_path = Path(config.raw.get("data", {}).get("path", ""))
+    data = config.raw.get("data", {})
+    data_path = Path(data.get("input_csv") or data.get("path") or "")
+    if str(data_path) in {"", "."}:
+        raise ValueError("Benchmark config must define data.input_csv.")
     if not data_path.is_absolute():
         candidate = config.path.parent / data_path
         data_path = candidate if candidate.exists() else data_path
@@ -926,12 +1265,48 @@ def _cross_validate_job(
     X: pd.DataFrame,
     y: pd.Series,
     sample_weight: pd.Series | None,
+    strategy: str = "stratified_pooled",
+    groups: pd.Series | None = None,
+    patient_groups: pd.Series | None = None,
+    cohort_values: pd.Series | None = None,
+    synthetic_output_dir: Path | None = None,
+    episode_identifiers: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    splitter = _build_splitter(config, y)
+    if strategy == "leave_one_cohort_out":
+        if groups is None:
+            raise ValueError("Leave-one-cohort-out evaluation requires cohort values.")
+        unique_groups = sorted(pd.Series(groups).dropna().unique().tolist(), key=str)
+        if len(unique_groups) < 2:
+            raise ValueError("Leave-one-cohort-out evaluation requires at least two cohorts.")
+        splits = []
+        group_array = np.asarray(groups)
+        for held_out in unique_groups:
+            validation_idx = np.flatnonzero(group_array == held_out)
+            train_idx = np.flatnonzero(group_array != held_out)
+            if patient_groups is not None:
+                held_out_patients = set(patient_groups.iloc[validation_idx].tolist())
+                train_idx = np.asarray([
+                    idx for idx in train_idx
+                    if patient_groups.iloc[idx] not in held_out_patients
+                ], dtype=int)
+            if not len(train_idx) or not len(validation_idx):
+                continue
+            splits.append((train_idx, validation_idx, str(held_out)))
+    else:
+        splitter = _build_splitter(
+            config, y, task_type=_model_task_type(job), cohort_values=cohort_values,
+            groups=patient_groups,
+        )
+        strata = _joint_strata(y, cohort_values, _model_task_type(job))
+        split_iter = (
+            splitter.split(X, strata, patient_groups)
+            if patient_groups is not None else splitter.split(X, strata)
+        )
+        splits = [(a, b, None) for a, b in split_iter]
     fold_rows = []
     prediction_frames = []
 
-    for fold, (train_idx, validation_idx) in enumerate(splitter.split(X, y)):
+    for fold, (train_idx, validation_idx, held_out_cohort) in enumerate(splits):
         estimator = clone(pipeline)
         fit_params = {}
         if sample_weight is not None:
@@ -939,6 +1314,12 @@ def _cross_validate_job(
         # sklearn Pipeline.fit calls fit/fit_transform on every preprocessing
         # step using only the fold-training rows, then fits the final model.
         estimator.fit(X.iloc[train_idx], y.iloc[train_idx], **fit_params)
+        if synthetic_output_dir is not None:
+            _save_synthetic_episodes(
+                estimator, synthetic_output_dir / f"fold_{fold:02d}.csv",
+                episode_identifiers=episode_identifiers,
+                fit_context=strategy, fold=fold,
+            )
 
         y_true = y.iloc[validation_idx].reset_index(drop=True)
         # Pipeline.predict calls transform on the fitted preprocessing steps for
@@ -946,14 +1327,18 @@ def _cross_validate_job(
         y_pred = pd.Series(
             np.asarray(estimator.predict(X.iloc[validation_idx])).ravel()
         ).reset_index(drop=True)
-        proba = _predict_proba(estimator, X.iloc[validation_idx])
+        proba = (
+            _predict_proba(estimator, X.iloc[validation_idx])
+            if _model_task_type(job) != "continuous"
+            else None
+        )
         classes = _estimator_classes(estimator)
         fold_metrics = _aggregate_metrics(
             y_true=y_true,
             y_pred=y_pred,
             proba=proba,
             classes=classes,
-            task_type=job.target.task_type,
+            task_type=_model_task_type(job),
             positive_label=job.target.positive_label,
         )
         fold_metrics.update(
@@ -961,6 +1346,8 @@ def _cross_validate_job(
                 "fold": fold,
                 "train_rows": int(len(train_idx)),
                 "validation_rows": int(len(validation_idx)),
+                "evaluation": strategy,
+                "held_out_cohort": held_out_cohort,
             }
         )
         fold_rows.append(fold_metrics)
@@ -971,14 +1358,68 @@ def _cross_validate_job(
                 "row_index": X.index[validation_idx],
                 "y_true": y_true,
                 "y_pred": y_pred,
+                "evaluation": strategy,
+                "held_out_cohort": held_out_cohort,
             }
         )
         if proba is not None:
+            all_classes = sorted(pd.Series(y).dropna().unique().tolist(), key=str)
+            probability_columns = {
+                f"proba_{class_value}": np.zeros(len(pred_frame), dtype=float)
+                for class_value in all_classes
+            }
             for class_idx, class_value in enumerate(classes):
-                pred_frame[f"proba_{class_value}"] = proba[:, class_idx]
+                probability_columns[f"proba_{class_value}"] = proba[:, class_idx]
+            pred_frame = pd.concat(
+                [pred_frame, pd.DataFrame(probability_columns, index=pred_frame.index)],
+                axis=1,
+            )
         prediction_frames.append(pred_frame)
 
     return pd.DataFrame(fold_rows), pd.concat(prediction_frames, ignore_index=True)
+
+
+def _evaluation_comparison(
+    metric: str | None,
+    pooled_metrics: Dict[str, Any],
+    leave_one_cohort_metrics: Dict[str, Any],
+) -> Dict[str, Any]:
+    if not metric or metric not in pooled_metrics or metric not in leave_one_cohort_metrics:
+        return {"metric": metric, "pooled": None, "leave_one_cohort_out": None, "difference": None}
+    pooled = pooled_metrics[metric]
+    leave_one_cohort = leave_one_cohort_metrics[metric]
+    return {
+        "metric": metric,
+        "pooled": pooled,
+        "leave_one_cohort_out": leave_one_cohort,
+        "difference": (
+            leave_one_cohort - pooled
+            if pooled is not None and leave_one_cohort is not None
+            else None
+        ),
+    }
+
+
+def _save_synthetic_episodes(estimator, path, *, episode_identifiers, fit_context, fold):
+    """Write generated examples with exact source rows and interpolation steps."""
+    sampler = getattr(estimator, "named_steps", {}).get("smotenc")
+    if sampler is None:
+        return None
+    frame = sampler.synthetic_episodes_.copy()
+    context = f"{fit_context}_fold_{fold}" if fold is not None else fit_context
+    frame["synthetic_episode_id"] = context + "__" + frame["synthetic_episode_id"].astype(str)
+    frame.insert(0, "fit_context", fit_context)
+    frame.insert(1, "fold", fold)
+    if episode_identifiers is not None and "episode_id" in episode_identifiers:
+        for suffix in ("a", "b"):
+            source_column = f"source_row_index_{suffix}"
+            id_column = f"source_episode_id_{suffix}"
+            identifiers = episode_identifiers["episode_id"]
+            frame[id_column] = frame[source_column].map(identifiers)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(path, index=False)
+    return path
 
 
 def _fit_and_evaluate_test(
@@ -990,7 +1431,9 @@ def _fit_and_evaluate_test(
     X_test: pd.DataFrame,
     y_test: pd.Series,
     sample_weight_train: pd.Series | None,
-) -> tuple[Dict[str, Any], pd.DataFrame]:
+    synthetic_output_path: Path | None = None,
+    episode_identifiers: pd.DataFrame | None = None,
+) -> tuple[Dict[str, Any], pd.DataFrame, Any]:
     estimator = clone(pipeline)
     fit_params = {}
     if sample_weight_train is not None:
@@ -998,18 +1441,28 @@ def _fit_and_evaluate_test(
     # Fit the whole pipeline once on the full training subset. The held-out test
     # set is not seen while preprocessing statistics or model parameters are fit.
     estimator.fit(X_train, y_train, **fit_params)
+    if synthetic_output_path is not None:
+        _save_synthetic_episodes(
+            estimator, synthetic_output_path,
+            episode_identifiers=episode_identifiers,
+            fit_context="test_train_partition", fold=None,
+        )
 
     # This prediction path applies Pipeline.transform to X_test before the model
     # predicts, reusing preprocessing learned from X_train.
     y_pred = pd.Series(np.asarray(estimator.predict(X_test)).ravel(), index=X_test.index)
-    proba = _predict_proba(estimator, X_test)
+    proba = (
+        _predict_proba(estimator, X_test)
+        if _model_task_type(job) != "continuous"
+        else None
+    )
     classes = _estimator_classes(estimator)
     metrics = _aggregate_metrics(
         y_true=y_test,
         y_pred=y_pred,
         proba=proba,
         classes=classes,
-        task_type=job.target.task_type,
+        task_type=_model_task_type(job),
         positive_label=job.target.positive_label,
     )
     predictions = pd.DataFrame(
@@ -1020,8 +1473,14 @@ def _fit_and_evaluate_test(
         }
     )
     if proba is not None:
-        for class_idx, class_value in enumerate(classes):
-            predictions[f"proba_{class_value}"] = proba[:, class_idx]
+        probability_columns = {
+            f"proba_{class_value}": proba[:, class_idx]
+            for class_idx, class_value in enumerate(classes)
+        }
+        predictions = pd.concat(
+            [predictions, pd.DataFrame(probability_columns, index=predictions.index)],
+            axis=1,
+        )
     return metrics, predictions, estimator
 
 
@@ -1035,15 +1494,47 @@ def _build_and_write_audit(
     job: BenchmarkJob,
 ) -> Dict[str, Any]:
     preprocess = final_estimator.named_steps["preprocess"]
+    encoder = final_estimator.named_steps.get("autoencoder")
     correlation_filter = final_estimator.named_steps["correlation_filter"]
     feature_selection = final_estimator.named_steps["feature_selection"]
+
+    preprocessing_audit = save_preprocessing_audit(
+        final_estimator,
+        split_data["X_train"],
+        output_dir / "preprocessing_audit",
+        groups=split_data.get("groups_train"),
+        row_identifiers=prepared["episode_identifiers"].loc[split_data["X_train"].index],
+        transform_frames={"test": split_data["X_test"]},
+        transform_identifiers={
+            "test": prepared["episode_identifiers"].loc[split_data["X_test"].index]
+        },
+    )
 
     transformed_train = preprocess.transform(split_data["X_train"])
     transformed_train = _as_dataframe(
         transformed_train, preprocess.get_feature_names_out()
     )
+    if encoder is not None:
+        transformed_train = _as_dataframe(
+            encoder.transform(transformed_train), encoder.get_feature_names_out()
+        )
+    # Ask the fitted transformers for their names one step at a time. An
+    # imbalanced-learn pipeline may have samplers before ``preprocess``;
+    # samplers such as SMOTENC do not implement get_feature_names_out(), so
+    # asking the sliced pipeline for names fails even though fitting worked.
+    transformed_feature_names = (
+        encoder.get_feature_names_out().tolist()
+        if encoder is not None
+        else preprocess.get_feature_names_out().tolist()
+    )
+    correlated_feature_names = correlation_filter.get_feature_names_out(
+        transformed_feature_names
+    ).tolist()
+    selected_feature_names = feature_selection.get_feature_names_out(
+        correlated_feature_names
+    ).tolist()
     final_features = _ranked_final_features(
-        final_estimator[:-1].get_feature_names_out().tolist(),
+        selected_feature_names,
         feature_selection,
     )
 
@@ -1104,6 +1595,11 @@ def _build_and_write_audit(
 
     summary = {
         "rows": {
+            "input_rows_before_hospital_filter": prepared[
+                "input_rows_before_hospital_filter"
+            ],
+            "hospital_filter": prepared["hospital_filter"],
+            "rows_after_hospital_filter": prepared["rows_after_hospital_filter"],
             "original_rows": prepared["original_rows"],
             "rows_dropped_missing_target": prepared["dropped_missing_target_rows"],
             "rows_after_target_na_drop": prepared["rows_after_target_na_drop"],
@@ -1150,9 +1646,10 @@ def _build_and_write_audit(
             },
             "selected_input_features": len(prepared["feature_columns"]),
             "features_dropped_too_many_na": {
-                "count": 0,
-                "columns": [],
-                "status": "not_configured",
+                "count": len(preprocess.dropped_missing_features_),
+                "columns": preprocess.dropped_missing_features_,
+                "status": "train_fitted" if preprocess.max_feature_missing_fraction is not None else "not_configured",
+                "max_missing_fraction": preprocess.max_feature_missing_fraction,
             },
             "recoded_variables_created": {
                 "count": len(qcut_created),
@@ -1160,11 +1657,15 @@ def _build_and_write_audit(
                 "source": "qcut_numeric",
             },
             "imputation": {
+                "missing_data_strategy": job.missing_data_strategy,
+                "missingness_threshold": job.missingness_threshold,
+                "missingness_indicators": job.missingness_indicators,
                 "numeric_strategy": job.feature_policy.impute_numeric,
                 "categorical_strategy": job.feature_policy.impute_categorical,
                 "imputed_feature_count": int(len(imputation_report)),
                 "details_file": "imputation_report.csv",
             },
+            "preprocessing_trace": preprocessing_audit,
             "iqr_outlier_handling": {
                 "strategy": job.feature_policy.iqr_outlier_handling,
                 "multiplier": job.feature_policy.iqr_multiplier,
@@ -1181,6 +1682,19 @@ def _build_and_write_audit(
                 "created_columns": qcut_created,
             },
             "categorical_encoding": _categorical_encoding_summary(preprocess),
+            "autoencoder": {
+                "architecture": job.encoder_architecture,
+                "strategy": job.representation_strategy,
+                "latent_dimension": job.latent_dimension,
+                "corruption_rate": job.corruption_rate,
+                "mortality_loss_weight": job.mortality_loss_weight,
+                "missingness_mask": job.missingness_mask,
+                "enabled": encoder is not None,
+                "input_features": len(getattr(encoder, "feature_names_in_", [])) if encoder is not None else None,
+                "output_features": len(getattr(encoder, "feature_names_out_", [])) if encoder is not None else None,
+                "iterations": getattr(encoder, "n_iter_", None) if encoder is not None else None,
+                "training_loss": getattr(encoder, "training_loss_", None) if encoder is not None else None,
+            },
             "calibration": {
                 "enabled": job.feature_policy.calibration.enabled,
                 "method": job.feature_policy.calibration.method,
@@ -1261,12 +1775,54 @@ def _build_and_write_audit(
             "correlation_pairs": "correlation_pairs.csv",
             "shap_rfecv_history": "shap_rfecv_history.csv",
             "shap_rfecv_selected_features": "shap_rfecv_selected_features.csv",
+            "preprocessing_audit": "preprocessing_audit/audit.json",
+            "hospital_split_balance": "hospital_split_balance.csv",
         },
     }
     return {
         "summary": summary,
         "files": list(summary["files"].values()),
     }
+
+
+def _write_hospital_split_balance(path, prepared, split_data, cv_predictions, job):
+    """Write realized site and event counts for holdout and each validation fold."""
+    y = prepared["y"]
+    hospitals = prepared.get("cohort_values")
+    groups = prepared.get("patient_groups")
+    is_binary = _model_task_type(job) == "binary"
+    positive_label = job.target.positive_label if job.target.positive_label is not None else 1
+    partitions = [
+        ("holdout", "train", split_data["X_train"].index),
+        ("holdout", "test", split_data["X_test"].index),
+    ]
+    for fold in sorted(cv_predictions["fold"].unique().tolist()):
+        indices = cv_predictions.loc[cv_predictions["fold"].eq(fold), "row_index"].tolist()
+        partitions.append((f"validation_fold_{fold}", "validation", indices))
+    rows = []
+    for fold_name, partition, indices in partitions:
+        indices = pd.Index(indices)
+        target = y.loc[indices]
+        site_values = (
+            pd.Series("all", index=indices)
+            if hospitals is None else hospitals.loc[indices].astype("string").fillna("<missing>")
+        )
+        group_values = None if groups is None else groups.loc[indices]
+        for hospital in sorted(site_values.unique().tolist(), key=str):
+            selected_indices = site_values.index[site_values.eq(hospital).to_numpy()]
+            site_y = target.loc[selected_indices]
+            site_groups = None if group_values is None else group_values.loc[site_y.index]
+            rows.append({
+                "fold": fold_name,
+                "partition": partition,
+                "hospital": str(hospital),
+                "rows": int(len(site_y)),
+                "patient_groups": None if site_groups is None else int(site_groups.nunique()),
+                "positive_cases": int(site_y.eq(positive_label).sum()) if is_binary else None,
+                "prevalence": float(site_y.eq(positive_label).mean()) if is_binary and len(site_y) else None,
+                "mean_target": float(pd.to_numeric(site_y, errors="coerce").mean()) if not is_binary else None,
+            })
+    pd.DataFrame(rows).to_csv(path, index=False)
 
 
 def job_feature_cv_summary(job: BenchmarkJob, split_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1287,9 +1843,10 @@ def _imputation_report(preprocess) -> pd.DataFrame:
     rows = []
     numeric_builder = preprocess.numeric_pipeline_
     if numeric_builder.imputer_ is not None:
+        statistics = getattr(numeric_builder.imputer_, "statistics_", None)
         for column, value in zip(
             numeric_builder.feature_names_out_,
-            numeric_builder.imputer_.statistics_,
+            statistics if statistics is not None else [None] * len(numeric_builder.feature_names_out_),
         ):
             rows.append(
                 {
@@ -1301,7 +1858,7 @@ def _imputation_report(preprocess) -> pd.DataFrame:
             )
     if preprocess.categorical_imputer_ is not None:
         for column, value in zip(
-            list(preprocess.categorical_columns),
+            list(preprocess.categorical_columns_),
             preprocess.categorical_imputer_.statistics_,
         ):
             rows.append(
@@ -1392,7 +1949,11 @@ def _top_correlation_pairs(
 
 
 def _categorical_encoding_summary(preprocess) -> Dict[str, Any]:
-    columns = list(preprocess.categorical_columns)
+    # The fitted preprocessor may drop columns whose missingness exceeds the
+    # configured threshold. Report and encode only the columns the encoder saw.
+    columns = list(
+        getattr(preprocess, "categorical_columns_", preprocess.categorical_columns)
+    )
     if preprocess.one_hot_encoder_ is None:
         return {
             "handling": preprocess.categorical_handling,
@@ -1664,7 +2225,24 @@ def _shap_rfecv_history(feature_selection) -> pd.DataFrame:
                 "n_features": item.get("n_features"),
                 "cv_score": item.get("cv_score"),
                 "best_score_so_far": item.get("best_score_so_far"),
+                "metric_delta": item.get("metric_delta"),
                 "removed_features": "|".join(item.get("removed_features") or []),
+                "status": getattr(feature_selection, "status_", "unknown"),
+            }
+        )
+    if not rows:
+        # A blank CSV is ambiguous: it used to look like RFECV had failed even
+        # when the feature set was intentionally configured as ``none``. Keep
+        # the audit artifact non-empty and explicit about why no curve exists.
+        rows.append(
+            {
+                "round": 0,
+                "n_features": len(getattr(feature_selection, "selected_features_", [])),
+                "cv_score": None,
+                "best_score_so_far": None,
+                "metric_delta": None,
+                "removed_features": "",
+                "status": getattr(feature_selection, "status_", "not_configured"),
             }
         )
     return pd.DataFrame(
@@ -1674,7 +2252,9 @@ def _shap_rfecv_history(feature_selection) -> pd.DataFrame:
             "n_features",
             "cv_score",
             "best_score_so_far",
+            "metric_delta",
             "removed_features",
+            "status",
         ],
     )
 
@@ -1683,26 +2263,75 @@ def _build_splitter(
     config: BenchmarkConfig,
     y: pd.Series,
     cv_splits: int | None = None,
+    task_type: str = "binary",
+    cohort_values: pd.Series | None = None,
+    groups: pd.Series | None = None,
 ):
     if config.split.strategy != "cross_validation":
         raise NotImplementedError(
             "Only split.strategy='cross_validation' is implemented in this slice."
         )
     requested_splits = cv_splits or config.split.cv_splits
-    n_splits = min(requested_splits, int(y.value_counts().min()))
+    if not config.split.stratify:
+        if groups is not None:
+            n_splits = min(requested_splits, pd.Series(groups).nunique())
+            if n_splits < 2:
+                raise ValueError("Need at least two independent patient groups for grouped CV.")
+            return GroupKFold(n_splits=n_splits)
+        return KFold(
+            n_splits=min(requested_splits, len(y)),
+            shuffle=True,
+            random_state=config.split.random_state,
+        )
+    strata = _joint_strata(y, cohort_values, task_type)
+    if groups is not None:
+        group_counts = pd.DataFrame({
+            "group": pd.Series(groups).reset_index(drop=True),
+            "stratum": strata.reset_index(drop=True),
+        }).groupby("stratum", observed=False)["group"].nunique()
+        n_splits = min(requested_splits, int(group_counts.min()))
+    else:
+        n_splits = min(requested_splits, int(strata.value_counts().min()))
     if n_splits < 2:
-        raise ValueError("Need at least two rows per class for stratified CV.")
-    if config.split.stratify:
-        return StratifiedKFold(
+        unit = "patient groups" if groups is not None else "rows"
+        raise ValueError(f"Need at least two {unit} per target/hospital stratum for stratified CV.")
+    if groups is not None:
+        return StratifiedGroupKFold(
             n_splits=n_splits,
             shuffle=True,
             random_state=config.split.random_state,
         )
-    return KFold(
-        n_splits=min(requested_splits, len(y)),
+    return StratifiedKFold(
+        n_splits=n_splits,
         shuffle=True,
         random_state=config.split.random_state,
     )
+
+
+def _joint_strata(y, cohorts=None, task_type="binary", max_bins=5):
+    """Combine hospital with target labels (or within-hospital target quantiles)."""
+    y = pd.Series(y).reset_index(drop=True)
+    hospital = (
+        pd.Series("all", index=y.index)
+        if cohorts is None
+        else pd.Series(cohorts).reset_index(drop=True).astype("string").fillna("<missing>")
+    )
+    if task_type in {"binary", "conditional_binary"}:
+        target = y.astype("string").fillna("<missing>")
+    else:
+        target = pd.Series(index=y.index, dtype="string")
+        for _, indices in hospital.groupby(hospital, sort=False).groups.items():
+            positions = list(indices)
+            values = y.iloc[positions]
+            bins = min(max_bins, int(values.nunique()))
+            if bins < 2:
+                target.iloc[positions] = "0"
+            else:
+                labels = pd.qcut(
+                    values.rank(method="first"), q=bins, labels=False, duplicates="drop"
+                )
+                target.iloc[positions] = labels.astype(str).to_numpy()
+    return (hospital.astype(str) + "::" + target.astype(str)).astype("category")
 
 
 def _aggregate_metrics(
@@ -1714,6 +2343,24 @@ def _aggregate_metrics(
     task_type: str,
     positive_label: Any | None,
 ) -> Dict[str, Any]:
+    if task_type == "continuous":
+        rmse = _safe_metric(
+            lambda actual, predicted: float(
+                np.sqrt(mean_squared_error(actual, predicted))
+            ),
+            y_true,
+            y_pred,
+        )
+        mae = _safe_metric(mean_absolute_error, y_true, y_pred)
+        r2 = _safe_metric(r2_score, y_true, y_pred)
+        return {
+            "rmse": rmse,
+            "neg_root_mean_squared_error": None if rmse is None else -rmse,
+            "mae": mae,
+            "neg_mean_absolute_error": None if mae is None else -mae,
+            "r2": r2,
+        }
+
     class_report = classification_report(
         y_true,
         y_pred,
@@ -1820,3 +2467,22 @@ def _prediction_probabilities(predictions: pd.DataFrame) -> np.ndarray | None:
     if not proba_columns:
         return None
     return predictions[proba_columns].to_numpy()
+
+
+def _probability_column_for_label(columns, label: Any) -> str | None:
+    """Find a class probability column despite numeric labels like 1 vs 1.0."""
+    column_names = set(columns)
+    direct = f"proba_{label}"
+    if direct in column_names:
+        return direct
+    if isinstance(label, (int, float, np.number)) and not isinstance(label, (bool, np.bool_)):
+        for column in column_names:
+            if not column.startswith("proba_"):
+                continue
+            suffix = column.removeprefix("proba_")
+            try:
+                if float(suffix) == float(label):
+                    return column
+            except ValueError:
+                continue
+    return None

@@ -42,6 +42,11 @@ class FeatureViewSpec:
     exclude_columns: List[str] = field(default_factory=list)
     exclude_patterns: List[str] = field(default_factory=list)
     groups: Dict[str, str] = field(default_factory=dict)
+    # Optional representation transform applied to continuous numeric columns
+    # after the view has selected its columns.  This keeps qcut a true feature
+    # view while preserving each model's other preprocessing policy settings.
+    qcut_numeric: Optional[str] = None
+    qcut_bins: Optional[int] = None
 
 
 @dataclass
@@ -77,6 +82,7 @@ class FeaturePolicySpec:
     scale: str = "none"
     impute_numeric: str = "median"
     impute_categorical: str = "most_frequent"
+    max_feature_missing_fraction: Optional[float] = None
     qcut_numeric: str = "none"
     qcut_bins: int = 4
     iqr_outlier_handling: str = "none"
@@ -97,6 +103,9 @@ class SplitSpec:
     cv_splits: int = 5
     random_state: int = 42
     stratify: bool = True
+    evaluations: List[str] = field(default_factory=lambda: ["stratified_pooled"])
+    cohort_column: str = "hospital"
+    group_column: Optional[str] = "record_id"
 
 
 @dataclass(frozen=True)
@@ -153,7 +162,7 @@ class TuningSpec:
     timeout_seconds: Optional[int] = None
     cv_splits: int = 3
     metric: Optional[str] = None
-    direction: str = "maximize"
+    direction: str = "auto"
     reuse_existing: bool = True
     storage: str = "sqlite"
     models: List[str] = field(default_factory=list)
@@ -186,13 +195,38 @@ class BenchmarkJob:
     feature_policy: FeaturePolicySpec
     feature_view: FeatureViewSpec
     feature_set: FeatureSetSpec
+    oversampling: str = "none"
+    oversampling_strategy: str = "auto"
+    smotenc_k_neighbors: int = 5
+    encoder_architecture: str = "none"
+    representation_strategy: str = "imputation"
+    latent_dimension: int | None = None
+    corruption_rate: float = 0.0
+    mortality_loss_weight: float = 0.0
+    missingness_mask: bool = True
+    missing_data_strategy: str = "median"
+    missingness_threshold: float | None = None
+    missingness_indicators: bool = False
 
     @property
     def slug(self) -> str:
-        return (
+        base = (
             f"{self.target.name}__{self.model_name}__"
-            f"{self.feature_view.name}__{self.feature_set.name}"
+            f"{self.feature_view.name}__{self.feature_set.name}__{self.oversampling}"
         )
+        # Keep ordinary benchmark paths readable.  Autoencoder details are
+        # only meaningful for the later representation-learning study and are
+        # therefore added when an AE job is actually being run.
+        ae_strategy = self.missing_data_strategy in {"masked_dae", "mixed_dae", "miwae"}
+        if self.encoder_architecture != "none" or ae_strategy:
+            return base + (
+                f"__ae-{self.encoder_architecture}-{self.representation_strategy}"
+                f"-z{self.latent_dimension or 'none'}"
+                f"-c{self.corruption_rate:g}"
+                f"-mw{self.mortality_loss_weight:g}"
+                f"-mask{int(self.missingness_mask)}"
+            )
+        return base
 
 
 @dataclass
