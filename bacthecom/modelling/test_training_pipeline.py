@@ -56,6 +56,7 @@ class TrainingPipelineTests(unittest.TestCase):
 
     def test_benchmark_handoff_defaults(self):
         cfg = make_config(handoff(), ['patient'])
+        self.assertEqual(cfg['perform_rfecv'], 'nested')
         self.assertEqual(cfg['group_columns'], ['patient'])
         self.assertEqual(cfg['training']['n_trials'], 250)
         self.assertEqual([run['benchmark']['training_variant'] for run in cfg['runs']],
@@ -65,6 +66,18 @@ class TrainingPipelineTests(unittest.TestCase):
         self.assertEqual(cfg['runs'][0]['benchmark']['feature_policy']['impute_numeric'], 'mean')
         self.assertFalse(cfg['runs'][0]['benchmark']['feature_policy']['calibration']['enabled'])
         self.assertTrue(cfg['runs'][1]['benchmark']['feature_policy']['calibration']['enabled'])
+
+    def test_benchmark_handoff_can_disable_rfecv(self):
+        payload = handoff()
+        payload['perform_rfecv'] = False
+        cfg = make_config(payload, ['patient'])
+        self.assertFalse(cfg['perform_rfecv'])
+
+    def test_benchmark_handoff_supports_grouped_rfecv(self):
+        payload = handoff()
+        payload['perform_rfecv'] = 'grouped'
+        cfg = make_config(payload, ['patient'])
+        self.assertEqual(cfg['perform_rfecv'], 'grouped')
 
     def test_pooled_cohort_keeps_hospital_list(self):
         payload = handoff()
@@ -116,6 +129,15 @@ class TrainingPipelineTests(unittest.TestCase):
         settings = selected()
         settings['feature_policy']['calibration'] = {'enabled': True, 'method': 'sigmoid', 'cv': 3}
         model_pipeline.validate_settings(settings)
+
+        centro_frame = pd.DataFrame({'centro': ['HURS', 'HUVR'], 'a': [1, 2]})
+        centro_run = {'benchmark': selected()}
+        centro_run['benchmark']['hospital'] = 'HURS'
+        centro_run['benchmark']['data'] = {'centro_column': 'centro'}
+        filtered, _, _ = data.filter_population(
+            centro_frame, centro_frame, pd.Series([0, 1]), centro_run
+        )
+        self.assertEqual(list(filtered.index), [0])
 
 
 if __name__ == '__main__':

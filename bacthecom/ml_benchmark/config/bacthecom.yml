@@ -2,142 +2,12 @@
 # `data.input_csv` is the combined cohort table. Centro selection is applied
 # by the runner immediately after reading this CSV.
 data:
-  input_csv: /data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/ANALYSIS/01-PREPROCESS/20261126_bacthecom_v14/cohort/20261126_bacthecom_v14_filtered.csv
+  input_csv: /data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/ANALYSIS/01-PREPROCESS/20261210_bacthecom_v17/cohort/20261210_bacthecom_v17_urgencias_filtered.csv
   centro_column: centro
   centro_filter: all
   weight_column: null
-  # Explicit clinical types for the v8 cohort CSV. These numeric-coded binary
-  # flags and ordinal scores must stay categorical for preprocessing and SMOTENC.
-  categorical_columns:
-    - sexo
-    - mujer_gestante
-    - paciente_residencia
-    - infarto
-    - insuficiencia_cardiaca
-    - evp
-    - e_cerebrovascular
-    - demencia
-    - e_pulmonar_cronica
-    - ulcera_peptica
-    - colagenopatia
-    - hemiplejia
-    - erc
-    - neoplasia_tratamiento_activo
-    - neoplasia_solida_metastasica
-    - neoplasia_solida_no_metastasica
-    - linfoma
-    - leucemia
-    - sida
-    - hepatopatia_ligera
-    - hepatopatia_moderada_o_grave
-    - diabetes
-    - diabetes_sin_lesion_organo_diana
-    - diabetes_con_lesion_organo_diana
-    - inmunosupresion
-    - trasplante_organo_solido
-    - tph
-    - gran_quemado
-    - barthel_inf_90
-    - fiebre
-    - tos
-    - dificultad_respirar
-    - dolor_costal
-    - disuria
-    - polaquiuria
-    - tenesmo_vejiga
-    - tenesmo_ano_recto
-    - dolor_fosa_renal
-    - nauseas
-    - vomitos
-    - dolor_abdominal
-    - diarrea
-    - lesiones_piel
-    - lesiones_mucosas
-    - cefalea
-    - dolores_articulares
-    - foco__urinario
-    - foco__biliar
-    - foco__intraabdominal
-    - foco__cateter_venoso
-    - foco__pulmonar
-    - foco_other
-    - sepsis
-    - shock_septico
-    - somnolencia_estupor_coma
-    - hospit_ano_previo
-    - hospit_mes_previo
-    - hospit_ano_previo_uci
-    - cirugia_previa_sin_implante
-    - cirugia_previa_con_implante
-    - asistencia_sanitaria_prev
-    - hemodialisis_permanente
-    - dialisis_peritoneal
-    - cateter_venoso
-    - sonda_urinaria
-    - sonda_nasogastrica
-    - derivacion_ventriculoper
-    - valvula_prot_cardiaca
-    - portador_otros_disposit
-    - IRAs_nosocomial
-    - foco_controlable
-    - foco_controlado
-    - en_uci_antes_del_hemocultivo
-    - prev_antib_Penicilinas
-    - prev_antib_Cefalosporinas
-    - prev_antib_Carbapenemas
-    - prev_antib_Aminoglucosidos
-    - prev_antib_Quinolonas
-    - prev_antib_Glicopeptidos_lipopeptidos
-    - prev_antib_Macrolidos_lincosamidas
-    - prev_antib_Tetraciclinas
-    - prev_antib_Antifungicos
-    - prev_antib_Antituberculosos
-    - prev_antib_Otros_antibacterianos
-    - prev_antib_Otros_no_clasificados
-    - prev_antib_yes_no
-    - prev_antib_30d_yes_no
-    - infec_Ecoli
-    - infec_Klebsiella_p
-    - infec_Pseudomonas_a
-    - infec_Staphylococcus_a
-    - infec_Acinetobacter_b
-    - infec_Enterobacter
-    - infec_Otras_enterobacterias
-    - infec_Polimicrobiano
-    - infec_Other
-    - resistant_BLEE
-    - resistant_AMPC
-    - resistant_CARB
-    - resistant_MRSA
-    - multiresistant
-    - resistant_Other
-    - resistant_any
-    - prev_infec_Escherichia_coli
-    - prev_infec_Klebsiella_p
-    - prev_infec_Pseudomonas_a
-    - prev_infec_Staphylococcus_a
-    - prev_infec_Acinetobacter_b
-    - prev_infec_Enterobacter
-    - prev_infec_Other
-    - prev_resist_BLEE
-    - prev_resist_AMPC
-    - prev_resist_CARB
-    - prev_resist_MRSA
-    - prev_resist_MDR
-    - prev_resist_yes_no
-    - prev_infec_yes_no
-    - prev_infec_30d_yes_no
-    - prev_infec_90d_yes_no
-    - taquicardia
-    - taquipnea
-    - hipotension
-    - hipoxemia
-    - hipotermia_hipertermia
-    - foco_desconocido
-    - hepatopatia_yes_no
-    - indice_de_charlson
-    - escala_karnofsky
-    - qsofa
+  categorical_columns_source: auto
+  feature_categories_csv: auto
   target_like_columns:
     - mortalidad
     - mortalidad_7_dias
@@ -149,7 +19,7 @@ data:
     - estancia_prolongada_7d
     - estancia_prolongada_14d
     - estancia_prolongada_30d
-output_dir: 01-output_ml_benchmark_cohort_missingness_imputation
+output_dir: 01-output_ml_benchmark_cohort_missingness_imputation_urgencias
 
 # Optional fold-fitted representation learning. The baseline is always present
 # as AE-0 (architecture=none), and the explicit variants below are added to the
@@ -330,6 +200,26 @@ binary_predictors: &binary_predictors
   - taquipnea
   - taquicardia
   - hipoxemia
+  # Laboratory abnormality flags. Their raw laboratory counterparts are
+  # excluded from the continuous/qcut views below, but remain in all.
+  - leucopenia
+  - leucocitosis
+  - neutropenia
+  - neutrofilia
+  - linfopenia
+  - linfocitosis
+  - anemia
+  - anemia_grave
+  - trombocitopenia
+  - trombocitopenia_100k
+  - trombocitosis
+  - fosfatasa_alcalina_elevada
+  - hiperbilirrubinemia
+  - bilirrubina_directa_elevada
+  - creatinina_elevada
+  - creatinina_muy_elevada
+  - pcr_elevada
+  - pcr_muy_elevada
   - infec_Ecoli
   - infec_Klebsiella_p
   - infec_Pseudomonas_a
@@ -339,6 +229,8 @@ binary_predictors: &binary_predictors
   - infec_Otras_enterobacterias
   - infec_Polimicrobiano
   - infec_Other
+  - GNB_infection
+  - nonGNB_infection
   - resistant_BLEE
   - resistant_AMPC
   - resistant_CARB
@@ -378,11 +270,28 @@ binary_predictors: &binary_predictors
   - prev_antib_Otros_antibacterianos
   - prev_antib_Otros_no_clasificados
   - prev_antib_yes_no
+  - tto_empirico_yes_no
+  - tto_empirico_multi_dosis
+  - tto_empirico_multi_type
+  - tto_empirico_Penicilinas
+  - tto_empirico_Cefalosporinas
+  - tto_empirico_Carbapenemas
+  - tto_empirico_Aminoglucosidos
+  - tto_empirico_Quinolonas
+  - tto_empirico_Glicopeptidos_lipopeptidos
+  - tto_empirico_Macrolidos_lincosamidas
+  - tto_empirico_Tetraciclinas
+  - tto_empirico_Antifungicos
+  - tto_empirico_Antituberculosos
+  - tto_empirico_Otros_antibacterianos
+  - tto_empirico_Otros_no_clasificados
+  - tto_empirico_via_oral
+  - tto_empirico_via_intravenosa
+  - tto_empirico_via_otra
   - prev_antib_30d_yes_no
   - tph
   - trasplante_organo_solido
   - hipotermia_hipertermia
-  - prolonged_symptoms
   - foco__urinario
   - foco__biliar
   - foco__intraabdominal
@@ -394,12 +303,41 @@ binary_predictors: &binary_predictors
   - general_admission
   - urgencias_admission
 
+# Binary flags with an explicit raw sign/laboratory counterpart. Continuous
+# and qcut views remove only these flags; unrelated binary, categorical and
+# continuous predictors remain available in those views.
+binary_counterpart_patterns: &binary_counterpart_patterns
+  - hipertermia
+  - hipotermia
+  - hipotension
+  - hipertension
+  - taquipnea
+  - taquicardia
+  - hipoxemia
+  - leucopenia
+  - leucocitosis
+  - neutropenia
+  - neutrofilia
+  - linfopenia
+  - linfocitosis
+  - anemia
+  - anemia_grave
+  - trombocitopenia
+  - trombocitosis
+  - fosfatasa_alcalina_elevada
+  - hiperbilirrubinemia
+  - bilirrubina_directa_elevada
+  - creatinina_elevada
+  - creatinina_muy_elevada
+  - pcr_elevada
+  - pcr_muy_elevada
+
 feature_groups:
   predictor_type:
     alternatives:
       continuous:
         include_patterns: ['*']
-        exclude: *binary_predictors
+        exclude_patterns: *binary_counterpart_patterns
       binary:
         include: *binary_predictors
 
@@ -421,7 +359,8 @@ slurm:
   time: '06:00:00'
 
 matrix:
-  centro_filters: [all, HURS, HURyC, HUVH, HUVR]
+  # The UCI cohort contains HURS, HURyC, and HUVR; it has no HUVH records.
+  centro_filters: [all, HURS, HURyC, HUVR, HUVH]
   missing_data_strategies:
     - median
     - knn
@@ -445,19 +384,32 @@ matrix:
 
   feature_views:
     - name: continuous
+      description: All predictors except binary clinical flags that have an explicit raw sign/laboratory counterpart; unrelated binary and categorical predictors remain available.
       include_patterns: []
-      exclude_columns: [hospital, centro, record_id, fecha_ingreso, fecha_hemocultivo]
+      exclude_columns:
+        - hospital
+        - centro
+        - record_id
+        - fecha_ingreso
+        - fecha_hemocultivo
       groups: {predictor_type: continuous}
     - name: all
       include_patterns: ['*']
       exclude_columns: [hospital, centro, record_id, fecha_ingreso, fecha_hemocultivo]
     - name: binary
+      description: Binary predictors, including clinical signs and laboratory abnormality flags.
       include_patterns: []
       exclude_columns: [hospital, centro, record_id, fecha_ingreso, fecha_hemocultivo]
       groups: {predictor_type: binary}
     - name: qcut
-      description: Replace continuous predictors with four train-fitted quantile bins; binary predictors remain unchanged.
-      include_patterns: ['*']
-      exclude_columns: [hospital, centro, record_id, fecha_ingreso, fecha_hemocultivo]
+      description: Continuous-view predictors with four train-fitted quantile bins; only binary flags with raw sign/laboratory counterparts are excluded, while unrelated binary and categorical predictors remain available.
+      include_patterns: []
+      exclude_columns:
+        - hospital
+        - centro
+        - record_id
+        - fecha_ingreso
+        - fecha_hemocultivo
+      groups: {predictor_type: continuous}
       qcut_numeric: replace
       qcut_bins: 4

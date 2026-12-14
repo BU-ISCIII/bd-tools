@@ -47,16 +47,16 @@ Training preserves each benchmark run's hospital filter, feature view,
 imputation, missingness scenario, model and parameter overrides. If a run has
 no missingness cutoff recorded, training defaults to dropping features with
 more than 50% missing values. A cutoff explicitly recorded as `null` is
-preserved. Each run performs grouped RFECV inside grouped Optuna cross
-validation, then fits a final model on all eligible rows. Binary targets use
-average precision; continuous targets use mean absolute error.
+preserved. RFECV and Optuna use only the development partition and five
+patient-grouped folds. Binary targets use average precision; continuous
+targets use mean absolute error.
 
 New configs use RFECV steps that remove half the remaining features and one
 permutation repeat per step to limit repeated model fitting. This makes the
 feature path coarser and its importance estimates noisier than a 25% step with
 three repeats; adjust `rfecv.step_fraction` and `rfecv.permutation_repeats` when
-that extra resolution is needed. `training.timeout_seconds` limits Optuna only;
-RFECV runs before and after the search. The default Slurm array throttle is
+that extra resolution is needed. `training.timeout_seconds` limits Optuna only.
+The default Slurm array throttle is
 eight simultaneous runs and can be raised in `hpc_config.json` to match the
 cluster's available CPUs and memory.
 
@@ -64,13 +64,12 @@ Patient IDs default to `record_id`. Supply multiple columns when patient IDs
 are only unique within a hospital. Do not use `episode_id` as a patient group.
 
 Binary runs report operating points at a fixed 0.50 cutoff and at thresholds
-selected from training-side out-of-fold probabilities, including the Youden
-index (sensitivity + specificity − 1). When nested evaluation is enabled, each
-outer fold's Youden threshold is selected using only its inner training folds
-and evaluated on the held-out outer fold. The independent test cohort is never
-used to select a threshold. Youden is an additional operating point, not a
-guaranteed performance improvement; compare its sensitivity and specificity
-with the fixed cutoff and choose based on the intended clinical use.
+selected from development out-of-fold probabilities, including the Youden
+index (sensitivity + specificity − 1). The independent test cohort is never
+used to select a threshold; test metrics use the frozen development-derived
+thresholds. Youden is an additional operating point, not a guaranteed
+performance improvement; compare its sensitivity and specificity with the
+fixed cutoff and choose based on the intended clinical use.
 
 For benchmark handoffs, each selected binary configuration is expanded into an
 uncalibrated and a calibrated training run. Both variants use the same selected
@@ -79,30 +78,45 @@ features, preprocessing, and benchmark hyperparameters; calibration uses
 default. Calibration is evaluated separately and does not replace the
 uncalibrated model unless downstream model selection explicitly chooses it.
 
-Each completed run writes `full_model.joblib`, in-sample training predictions,
-grouped Optuna trials, RFECV histories, plots, sampled row-level SHAP values and
-a summary under `01-training/`. SHAP artifacts are `predictions/shap_values.npz`
-(row-level values), `shap_features.csv` (aligned transformed features and target),
-`shap_matrix.csv` (a directly plottable row-by-feature matrix),
-`shap_importance.csv` (mean absolute values) and `shap_metadata.json` (sample
-sizes, feature order and status). Up to 1000 eligible rows are explained against
-a background sample of up to 100 rows. A SHAP compatibility error is recorded
-in metadata and does not discard a completed model.
+The classical evaluation design first creates a patient-disjoint 30% test
+holdout, stratified as closely as possible by hospital and target. The
+remaining 70% development set is used for five-fold grouped CV, RFECV,
+Optuna, threshold selection and calibration. The final model is refit on the
+entire development set and evaluated once on the untouched test set.
+
+Training plots are split into `plots/training/` (development grouped-CV
+predictions; useful for model selection but not an independent estimate),
+`plots/test/` (the independent holdout estimate), and `plots/in_sample/`
+(final-model predictions on development rows used for fitting). There is no
+nested-CV plotting scope in the classical workflow.
+
+Each completed run writes `full_model.joblib`, development and test
+predictions, the immutable development/test assignment, grouped Optuna trials,
+RFECV histories, plots, sampled row-level SHAP values and a summary under
+`01-training/`. SHAP artifacts are grouped under `predictions/shap/`:
+`shap_development/`, `shap_validation/` (the development OOF row set), and
+`shap_test/` (the untouched holdout). Each split contains `shap_values.npz`
+(row-level values), `shap_features.csv` (aligned transformed features and
+target), `shap_matrix.csv` (a directly plottable row-by-feature matrix),
+`shap_importance.csv` (mean absolute values), and `shap_metadata.json` (split,
+sample sizes, feature order and status). Up to 1000 eligible rows are explained
+against a background sample of up to 100 rows. A SHAP compatibility error is
+recorded in metadata and prevents the run from being marked complete.
 Grouped validation writes hospital, patient-group and event counts to
-`predictions/fold_balance.csv`; nested evaluation also writes
-`predictions/nested_cv/outer_fold_balance.csv`. Fit-specific preprocessing
+`predictions/fold_balance.csv`. Fit-specific preprocessing
 directories under `predictions/preprocessing_audit/` record sorted feature
 missingness, correlation pairs and dropped-feature decisions, imputation
 details, IQR bounds and row-level outlier values with the resulting model input.
 Missingness and IQR records distinguish fit rows from their validation rows.
-Nested validation writes equivalent audit directories under each outer fold.
 RFECV checkpoints each completed feature step and grouped fold. Retrying an
 incomplete run resumes those checkpoints and the SQLite Optuna study; do not
 launch two workers for the same run directory at the same time. Progress logs
 include local timestamps for every Optuna trial and RFECV fit/importance stage,
 so long fitting steps can be distinguished from a stalled worker.
-Training predictions are produced by the final model on rows it was fit on;
-use grouped CV scores for performance estimates. To predict from a raw CSV:
+In-sample predictions are produced by the final model on development rows it
+was fit on. Use `oof_predictions.csv` for development-CV diagnostics and
+`test_predictions.csv` for the single independent performance estimate. To
+predict from a raw CSV:
 
 ```bash
 PYTHONPATH=DOC/bd-tools python -m bacthecom.modelling.cli predict \

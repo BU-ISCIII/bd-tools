@@ -19,7 +19,19 @@ def generate(config, hpc_path):
     project = Path(__file__).resolve().parents[4]
     cfg = json.loads(config.read_text())
     hpc = json.loads(hpc_path.read_text())
-    runs = [run['name'] for run in cfg['runs']]
+    def run_order(run):
+        hospital = run.get('benchmark', {}).get('hospital', run.get('hospital'))
+        pooled = isinstance(hospital, list) or str(hospital).casefold() == 'all'
+        selection = run.get('benchmark', {}).get('selection', {})
+        return (
+            0 if pooled else 1,
+            str(run.get('target', '')),
+            int(selection.get('rank', 0)),
+            str(run['name']),
+        )
+
+    ordered_runs = sorted(cfg['runs'], key=run_order)
+    runs = [run['name'] for run in ordered_runs]
     if not runs or len(set(runs)) != len(runs):
         raise ValueError('Run names must be unique and nonempty')
     for name in runs:
@@ -140,6 +152,41 @@ printf 'Submitted array %s. Logs: %s/logs/\n' "$JOB_ID" "$PWD"
             obsolete.unlink()
     for filename in ('_00_validate.sh', '_01_run_models.sh', '_run_model.sh', 'training.sbatch'):
         path = root / filename
+        path.chmod(path.stat().st_mode | 0o110)
+        subprocess.run(['bash', '-n', str(path)], check=True)
+    # Keep the post-training workflow explicit: collect/rank first, then
+    # generate an aggregate visual review, and export only after inspection.
+    # The merged plotter tolerates incomplete training folders and includes
+    # every completed scored run in its CSV/PNG outputs.
+    collect_script = root / '_03_collect_results.sh'
+    collect_script.write_text(f'''#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd -- "$(dirname -- "${{BASH_SOURCE[0]}}")" && pwd)"
+exec "${{PYTHON_BIN:-python3}}" {quote(project / 'ANALYSIS/04-TRAINING/report_training_models.py')} \\
+  --training-dir "$HERE/01-training" "$@"
+''')
+    merged_script = root / '_04_plot_merged_results.sh'
+    merged_script.write_text(f'''#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd -- "$(dirname -- "${{BASH_SOURCE[0]}}")" && pwd)"
+bash "$HERE/_03_collect_results.sh"
+exec "${{PYTHON_BIN:-python3}}" {quote(project / 'ANALYSIS/04-TRAINING/plot_merged_results.py')} \\
+  --training-dir "$HERE/01-training" \\
+  --report-dir "$HERE/02-results" "$@"
+''')
+    old_export = root / '_04_export_best_model.sh'
+    if old_export.exists():
+        old_export.unlink()
+    export_script = root / '_05_export_best_model.sh'
+    export_script.write_text(f'''#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd -- "$(dirname -- "${{BASH_SOURCE[0]}}")" && pwd)"
+PROJECT_DIR="$(cd -- "$HERE/../../.." && pwd)"
+    exec "${{PYTHON_BIN:-python3}}" {quote(project / 'ANALYSIS/04-TRAINING/export_best_models.py')} \\
+  --report-dir "$HERE/02-results" \\
+  --destination "$PROJECT_DIR/05-EVALUATION/$(basename -- "$HERE")" "$@"
+''')
+    for path in (collect_script, merged_script, export_script):
         path.chmod(path.stat().st_mode | 0o110)
         subprocess.run(['bash', '-n', str(path)], check=True)
     print('Prepared training.sbatch, _00_validate.sh and _01_run_models.sh. No jobs submitted.')

@@ -82,6 +82,7 @@ def render_slurm_script(
         f'#SBATCH --mem={slurm.get("mem", "8G")}',
         f'#SBATCH --time={slurm.get("time", "02:00:00")}',
         f'#SBATCH --output={slurm.get("output", "logs/benchmark_%A_%a.out")}',
+        f'#SBATCH --error={slurm.get("error", "logs/benchmark_%A_%a.err")}',
     ]
 
     body = dedent(

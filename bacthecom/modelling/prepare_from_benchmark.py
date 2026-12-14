@@ -20,6 +20,14 @@ def make_config(handoff, group_columns):
     config = json.loads((Path(__file__).parent/'config/training_config.json').read_text())
     if handoff.get('rfecv_step_fraction') is not None:
         config['rfecv']['step_fraction'] = float(handoff['rfecv_step_fraction'])
+    perform_rfecv = handoff.get('perform_rfecv', 'nested')
+    if perform_rfecv is True:
+        perform_rfecv = 'nested'
+    elif perform_rfecv is False:
+        perform_rfecv = False
+    elif perform_rfecv not in {'grouped', 'nested'}:
+        raise ValueError("perform_rfecv must be false, 'grouped', or 'nested'")
+    config['perform_rfecv'] = perform_rfecv
     cohort_hospitals = handoff.get('cohort_hospitals')
     if cohort_hospitals is not None:
         cohort_hospitals = [str(value).strip() for value in cohort_hospitals if str(value).strip()]
@@ -40,7 +48,15 @@ def make_config(handoff, group_columns):
     })
     # Benchmark model factories retain their own weighting defaults. Their Optuna
     # spaces tune tree counts directly (no held-out early stopping).
-    for r in sorted(selected, key=lambda x: (x['hospital'], x['target']['name'], x['selection']['rank'], x['name'])):
+    def run_order(r):
+        # Put pooled-cohort jobs first so the generated training config and
+        # Slurm array start with the all-hospital models.
+        hospital = r.get('hospital')
+        pooled = str(hospital).casefold() == 'all'
+        return (0 if pooled else 1, str(r['target']['name']),
+                int(r['selection']['rank']), str(r['name']))
+
+    for r in sorted(selected, key=run_order):
         task_type = r['target'].get('task_type')
         variants = ['uncalibrated']
         if calibration_config.get('enabled', True) and task_type in {'binary', 'conditional_binary'}:
@@ -121,8 +137,8 @@ def prepare(export_path, group_columns, hpc_config=None):
 
 `training_config.json` contains the top benchmark runs per target and cohort.
 Each direct benchmark run keeps its benchmark preprocessing and performs grouped
-RFECV and Optuna cross-validation over the full eligible cohort before fitting
-the final model.
+Optuna cross-validation over the full eligible cohort before fitting the final
+model. Grouped RFECV is controlled by `perform_rfecv` in `training_config.json`.
 
 Set `group_columns` to the patient identifier column(s) in the input CSV.
 An episode ID is not sufficient when patients have repeated episodes.

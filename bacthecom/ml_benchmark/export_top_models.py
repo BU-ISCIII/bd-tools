@@ -42,6 +42,15 @@ def resolve_run(run_dir: str | None, analysis_dir: Path, master: Path) -> Path:
 
 def training_runs(run_dir: Path, selected: pd.DataFrame) -> list[dict]:
     """Snapshot effective job settings, including matrix CLI overrides."""
+
+    def missingness_threshold(entry: dict) -> float | None:
+        # Newer matrices record the actual threshold (for example drop80).
+        # Keep compatibility with older matrices that only had drop50.
+        value = entry.get("max_feature_missing_fraction")
+        if value is not None and str(value).strip().casefold() not in {"", "none", "nan"}:
+            return float(value)
+        return .5 if str(entry.get("drop50", "")).casefold() == "yes" else None
+
     matrix = pd.read_csv(run_dir / "job_matrix.csv", keep_default_na=False)
     if matrix["global_index"].duplicated().any():
         raise ValueError("Duplicate global_index in job matrix")
@@ -56,11 +65,12 @@ def training_runs(run_dir: Path, selected: pd.DataFrame) -> list[dict]:
         config_path = (run_dir / entry["config"]).resolve()
         config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         effective = copy.deepcopy(config)
+        threshold = missingness_threshold(entry)
         effective.setdefault("data", {}).update(
             input_csv=entry["input_csv"], hospital_filter=entry["hospital"])
         for policy in effective.get("feature_policies", {}).values():
             policy.update(impute_numeric=entry["imputation_method"],
-                          max_feature_missing_fraction=.5 if entry["drop50"] == "yes" else None)
+                          max_feature_missing_fraction=threshold)
         for key in ("target", "model", "feature_policy", "feature_view", "feature_set"):
             if key not in summary:
                 raise ValueError(f"Missing effective {key} in {summary_path}")
@@ -68,7 +78,7 @@ def training_runs(run_dir: Path, selected: pd.DataFrame) -> list[dict]:
             raise ValueError(f"Stale or inconsistent summary: {summary_path}")
         policy = summary["feature_policy"]
         if (policy["impute_numeric"] != entry["imputation_method"] or
-                policy.get("max_feature_missing_fraction") != (.5 if entry["drop50"] == "yes" else None)):
+                policy.get("max_feature_missing_fraction") != threshold):
             raise ValueError(f"Preprocessing settings do not match matrix: {summary_path}")
         runs.append({
             "name": entry["combination_name"], "mode": "TARGET",
@@ -110,9 +120,14 @@ def export(
     cohort_hospitals: list[str] | None = None,
     include_pooled_cohort: bool = False,
     rfecv_step_fraction: float | None = None,
+    perform_rfecv: bool | str = "nested",
 ) -> Path:
     if top_n < 1:
         raise ValueError("top_n must be at least 1")
+    if perform_rfecv is True:
+        perform_rfecv = "nested"
+    elif perform_rfecv not in (False, "grouped", "nested"):
+        raise ValueError("perform_rfecv must be false, 'grouped', or 'nested'")
     rankings_path = run_dir / "results/reports/model_rankings.csv"
     if not rankings_path.is_file():
         raise FileNotFoundError(f"Run collection first; missing {rankings_path}")
@@ -226,6 +241,7 @@ def export(
         "cohort_hospitals": cohort_hospitals,
         "include_pooled_cohort": include_pooled_cohort,
         "rfecv_step_fraction": rfecv_step_fraction,
+        "perform_rfecv": perform_rfecv,
         "selection_basis": "validation only; ties broken by global_index",
         "runs": runs,
     }, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -270,6 +286,7 @@ def export(
             "cohort_hospitals": cohort_hospitals,
             "include_pooled_cohort": include_pooled_cohort,
             "rfecv_step_fraction": rfecv_step_fraction,
+            "perform_rfecv": perform_rfecv,
             "selection_metric": "validation main metric",
             "ranking_source": str(rankings_path),
             "models": exported,
@@ -285,29 +302,58 @@ def main() -> None:
     parser.add_argument("run_dir", nargs="?", help="Prepared benchmark run folder.")
     parser.add_argument("--analysis-dir", type=Path, default=package.parents[3] / "ANALYSIS/03-ML_BENCHMARK")
     parser.add_argument("--master", type=Path, default=package / "config/bacthecom.yml")
+    parser.add_argument("--config", type=Path, help="Export YAML (default: ANALYSIS/03-ML_BENCHMARK/export_config.yml).")
     parser.add_argument("--training-dir", type=Path, help="Destination root (default: sibling 04-TRAINING).")
-    parser.add_argument("--top-n", type=int, default=3)
-    parser.add_argument("--targets", nargs="+", help="Only export these target names.")
-    parser.add_argument("--hospitals", nargs="+", help="Only export these hospital values (case-insensitive).")
-    parser.add_argument("--cohort-hospitals", nargs="+", help="Hospitals used for the pooled training cohort.")
-    parser.add_argument("--include-pooled-cohort", action="store_true", help="Also export pooled `all` benchmark settings.")
+    parser.add_argument("--top-n", type=int)
+    parser.add_argument("--targets", nargs="+")
+    parser.add_argument("--hospitals", nargs="+")
+    parser.add_argument("--cohort-hospitals", nargs="+")
+    parser.add_argument("--include-pooled-cohort", action="store_true", default=None)
     parser.add_argument("--rfecv-step-fraction", type=float, help="RFECV removal fraction for generated training config.")
     args = parser.parse_args()
-    if args.top_n < 1:
+
+    analysis_dir = args.analysis_dir.resolve()
+    config_path = (args.config or analysis_dir / "export_config.yml").resolve()
+    export_config = {}
+    if config_path.is_file():
+        export_config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        if not isinstance(export_config, dict):
+            parser.error(f"Export config must contain a YAML mapping: {config_path}")
+
+    def configured(name: str, cli_value, default=None):
+        return cli_value if cli_value is not None else export_config.get(name, default)
+
+    run_folder = configured("run_folder", args.run_dir)
+    top_n = configured("top_n", args.top_n, 3)
+    targets = configured("targets", args.targets)
+    hospitals = configured("hospitals", args.hospitals)
+    cohort_hospitals = configured("cohort_hospitals", args.cohort_hospitals)
+    include_pooled = configured("include_pooled_cohort", args.include_pooled_cohort, False)
+    training_dir = configured("training_dir", args.training_dir)
+    rfecv_step_fraction = configured("rfecv_step_fraction", args.rfecv_step_fraction)
+    perform_rfecv = configured("perform_rfecv", None, "nested")
+    if perform_rfecv is True:
+        perform_rfecv = "nested"
+    if perform_rfecv not in (False, "grouped", "nested"):
+        parser.error("perform_rfecv must be false, 'grouped', or 'nested'")
+
+    if top_n is None or int(top_n) < 1:
         parser.error("--top-n must be at least 1")
-    run_dir = resolve_run(args.run_dir, args.analysis_dir.resolve(), args.master.resolve())
+    run_dir = resolve_run(run_folder, analysis_dir, args.master.resolve())
     output = export(
         run_dir,
-        args.top_n,
-        (args.training_dir or args.analysis_dir.resolve().parent / "04-TRAINING").resolve(),
-        args.targets,
-        args.hospitals,
-        args.cohort_hospitals,
-        args.include_pooled_cohort,
-        args.rfecv_step_fraction,
+        int(top_n),
+        (Path(training_dir).expanduser() if training_dir else analysis_dir.parent / "04-TRAINING").resolve(),
+        targets,
+        hospitals,
+        cohort_hospitals,
+        bool(include_pooled),
+        rfecv_step_fraction,
+        perform_rfecv,
     )
+    print(f"Export config: {config_path if config_path.is_file() else 'none (CLI/defaults)'}")
     print(f"Next stage: {output / 'selected_runs.json'}")
-    print(f"Exported top {args.top_n} jobs per hospital/target to {output}")
+    print(f"Exported top {top_n} jobs per hospital/target to {output}")
 
 
 if __name__ == "__main__":

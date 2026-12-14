@@ -34,13 +34,13 @@ feature_categories:
   Functional status:
     patterns: [escala_karnofsky, barthel_inf_90, situacion_funcional_basal]
   Symptoms and signs:
-    patterns: [fiebre, tos, dificultad_respirar, dolor_costal, disuria, polaquiuria, 'tenesmo*', dolor_fosa_renal, nauseas, vomitos, dolor_abdominal, diarrea, 'lesiones*', cefalea, dolores_articulares, temperatura, frec_cardiaca, frecuencia_respiratoria, 'tension_arterial*', saturacion_po2, taquicardia, taquipnea, hipotension, hipoxemia, hipotermia_hipertermia, duracion_sintoma, fecha_inicio_sintoma, prolonged_symptoms]
+    patterns: [fiebre, tos, dificultad_respirar, dolor_costal, disuria, polaquiuria, 'tenesmo*', dolor_fosa_renal, nauseas, vomitos, dolor_abdominal, diarrea, 'lesiones*', cefalea, dolores_articulares, temperatura, frec_cardiaca, frecuencia_respiratoria, 'tension_arterial*', saturacion_po2, taquicardia, taquipnea, hipotension, hipoxemia, hipotermia_hipertermia, duracion_sintoma, fecha_inicio_sintoma]
   Focus and Severity:
     patterns: [foco_desconocido, foco, foco_other, 'foco__*', sepsis, shock_septico, qsofa, somnolencia_estupor_coma, organo_aparato]
   Admission:
     patterns: [uci_admission, general_admission, urgencias_admission]
   Laboratory:
-    patterns: [leucocitos, neutrofilos, linfocitos, hemoglobina, plaquetas, ast, alt, fosfatasa_alcalina, ldh, bilirrubina_total, bilirrubina_directa, creatinina, lactato_serico, proteina_c_reactiva]
+    patterns: [leucocitos, neutrofilos, linfocitos, hemoglobina, plaquetas, ast, alt, fosfatasa_alcalina, ldh, bilirrubina_total, bilirrubina_directa, creatinina, lactato_serico, proteina_c_reactiva, NLR, PLR, SII ]
   Healthcare exposure:
     patterns: [treatment_history_matched, 'prev_hospit_*', 'hospit_*', 'cirugia_previa*', asistencia_sanitaria_prev, hemodialisis_permanente, dialisis_peritoneal, IRAs_nosocomial, en_uci_antes_del_hemocultivo]
   Devices:
@@ -52,7 +52,7 @@ feature_categories:
   Other cultures:
     patterns: ['otros_*', 'resistant_otros_*', multiresistant_otros, phenotype_otros_recorded, antibiogram_otros_recorded, 'microorganismo_otros_*', 'fenotipo_resistencia_otros_*', 'resultado_antibiograma_otros_*', 'especimen_otros_*', 'area_hosp_otros_*', 'id_otros_cultivos_*', 'fecha_otros_cultivos_*', 'fecha_ otros_cultivos_*']
   Current microbiology:
-    patterns: ['infec_*', 'resistant_*', multiresistant, phenotype_recorded, antibiogram_recorded, microorganismo, fenotipo_resistencia, hemo_positivo_si_no, 'resultado_antibiograma_hemocultivo_*', especimen_hemocultivo]
+    patterns: ['infec_*', 'resistant_*', multiresistant, GNB_infection, nonGNB_infection, phenotype_recorded, antibiogram_recorded, microorganismo, fenotipo_resistencia, hemo_positivo_si_no, 'resultado_antibiograma_hemocultivo_*', especimen_hemocultivo]
   Outcomes and post-episode information:
     patterns: ['mortalidad*', fecha_mortalidad, fecha_alta, 'duracion_uci', duracion_hospitalizacion, 'duracion_episodio_*', 'dias_hemocultivo_*', uci_por_el_episodio, 'fecha_*uci', foco_controlado, foco_controlable, control_foco]
   Identifiers and administrative fields:

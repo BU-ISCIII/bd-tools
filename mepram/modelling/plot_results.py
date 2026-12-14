@@ -28,6 +28,7 @@ For every readable prediction target:
         <target>_confusion_matrix.png
         <target>_roc_curve.png
         <target>_pr_curve.png
+        <target>_merged_metric_curves.png
         <target>_<report>_metrics.png
 
 Only the requested evaluation plots are produced:
@@ -85,6 +86,9 @@ plt.rcParams.update({
 
 # Blue is deliberately used for ROC/PR curves, as requested.
 CURVE_COLOR = "#1565C0"
+PR_CURVE_COLOR = "#E69F00"
+SENSITIVITY_COLOR = "#009E73"
+SPECIFICITY_COLOR = "#D55E00"
 CHANCE_COLOR = "0.55"
 CMAP_CONFUSION = "Blues"
 
@@ -1102,6 +1106,67 @@ def _plot_curves(
         fmt,
     ))
 
+    # ROC and PR curves have different conventional x-axes, but both are
+    # bounded on [0, 1]. The axis label makes that distinction explicit while
+    # allowing all requested metrics to be compared in one figure. Sensitivity
+    # and specificity use the ROC x-axis and the same threshold operating
+    # points as the ROC curve.
+    fig, ax = plt.subplots(figsize=(7.2, 6.0))
+    ax.plot(
+        fpr,
+        tpr,
+        color=CURVE_COLOR,
+        lw=2.3,
+        label=f"ROC (AUC = {roc_auc:.3f})",
+    )
+    ax.plot(
+        recall,
+        precision,
+        color=PR_CURVE_COLOR,
+        lw=2.3,
+        label=f"PR (AP = {pr_auc:.3f})",
+    )
+    ax.plot(
+        fpr,
+        tpr,
+        color=SENSITIVITY_COLOR,
+        lw=1.8,
+        linestyle="--",
+        label="Sensitivity",
+    )
+    ax.plot(
+        fpr,
+        1.0 - fpr,
+        color=SPECIFICITY_COLOR,
+        lw=1.8,
+        linestyle="-.",
+        label="Specificity",
+    )
+    ax.plot(
+        [0, 1],
+        [0, 1],
+        color=CHANCE_COLOR,
+        lw=1.0,
+        linestyle=":",
+        label="Chance",
+    )
+
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1.02)
+    ax.set_xlabel("False positive rate (ROC/sensitivity/specificity) or recall (PR)")
+    ax.set_ylabel("Metric value")
+    ax.set_title(f"{target_title}\nMerged performance curves", pad=10)
+    ax.legend(frameon=False, loc="best")
+    ax.grid(alpha=0.16, linewidth=0.7)
+    ax.spines[["top", "right"]].set_visible(False)
+
+    written.extend(_save(
+        fig,
+        output_dir / "performance" / f"{_safe_name(target_kind)}_merged_metric_curves",
+        dpi,
+        fmt,
+    ))
+
     return written
 
 
@@ -1721,6 +1786,7 @@ def process_run(
             "confusion_matrix",
             "roc_curve",
             "pr_curve",
+            "merged_metric_curves",
             "per_category_precision_recall_f1",
         ],
         "class_labels": TARGET_LABELS,

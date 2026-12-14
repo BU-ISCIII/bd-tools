@@ -64,19 +64,24 @@ def load_dataset(cfg):
     return data, data.copy(), groups
 
 
+def hospital_column(settings):
+    """Resolve the benchmark hospital column, including legacy centro configs."""
+    data = settings.get("data", {})
+    return data.get("hospital_column") or data.get("centro_column") or "hospital"
+
+
 def population_mask(data, run):
     """Select the same hospital population used for training and prediction."""
     settings = run["benchmark"]
     hospital = settings["hospital"]
+    column = hospital_column(settings)
     if isinstance(hospital, (list, tuple, set)):
         wanted = {str(value).strip().casefold() for value in hospital}
-        column = settings["data"].get("hospital_column", "hospital")
         if column not in data:
             raise ValueError(f"Hospital cohort requires input column {column!r}")
         return data[column].astype(str).str.strip().str.casefold().isin(wanted)
     if str(hospital).casefold() == "all":
         return pd.Series(True, index=data.index)
-    column = settings["data"].get("hospital_column", "hospital")
     if column not in data:
         raise ValueError(f"Hospital-specific run requires input column {column!r}")
     return data[column].astype(str).str.casefold().eq(str(hospital).casefold())

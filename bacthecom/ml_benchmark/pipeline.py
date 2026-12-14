@@ -138,6 +138,35 @@ class CorrelationFilter(BaseEstimator, TransformerMixin):
         return np.asarray([self.feature_names_in_[idx] for idx in self.kept_indices_])
 
 
+class ConstantFeatureFilter(BaseEstimator, TransformerMixin):
+    """Drop train-fitted features with one observed value before correlation."""
+
+    def fit(self, X, y=None):
+        self.feature_names_in_ = _feature_names(X)
+        frame = _as_frame(X, self.feature_names_in_)
+        self.n_rows_in_ = len(frame)
+        self.n_unique_ = frame.nunique(dropna=False)
+        self.constant_features_ = self.n_unique_.loc[self.n_unique_.le(1)].index.tolist()
+        self.constant_values_ = {
+            feature: (frame[feature].iloc[0] if len(frame) else np.nan)
+            for feature in self.constant_features_
+        }
+        self.kept_indices_ = [
+            index for index, name in enumerate(self.feature_names_in_)
+            if name not in set(self.constant_features_)
+        ]
+        self.feature_names_out_ = [self.feature_names_in_[index] for index in self.kept_indices_]
+        return self
+
+    def transform(self, X):
+        if isinstance(X, pd.DataFrame):
+            return X.iloc[:, self.kept_indices_]
+        return np.asarray(X)[:, self.kept_indices_]
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(self.feature_names_out_)
+
+
 def _correlation_pairs(
     corr: pd.DataFrame,
     threshold: float,
@@ -603,6 +632,9 @@ class BenchmarkPreprocessor(BaseEstimator, TransformerMixin):
             self.dropped_missing_features_.extend(newly_dropped)
             numeric_columns = [col for col in numeric_columns if col not in newly_dropped]
             categorical_columns = [col for col in categorical_columns if col not in newly_dropped]
+        self.input_missing_counts_ = X.isna().sum().to_dict()
+        self.numeric_missing_count_ = int(X[numeric_columns].isna().sum().sum())
+        self.categorical_missing_count_ = int(X[categorical_columns].isna().sum().sum())
         if not numeric_columns and not categorical_columns:
             raise ValueError("Missingness threshold removed every predictor.")
         self.numeric_columns_ = numeric_columns
@@ -776,6 +808,10 @@ class NumericFeatureBuilder(BaseEstimator, TransformerMixin):
             )
 
         cleaned = self._apply_iqr(X)
+        self.iqr_replaced_counts_ = {
+            column: int(((X[column] < lower) | (X[column] > upper)).sum())
+            for column, (lower, upper) in self.iqr_bounds_.items()
+        }
         self.qcut_bins_ = {}
         if self.qcut_numeric in {"append", "replace"}:
             for column in self.feature_names_in_:
@@ -819,6 +855,14 @@ class NumericFeatureBuilder(BaseEstimator, TransformerMixin):
                 upper = finite_values.max(axis=0, skipna=True).to_numpy(dtype=float)
                 lower = np.where(np.isfinite(lower), lower, -1.0e12)
                 upper = np.where(np.isfinite(upper), upper, 1.0e12)
+                # IterativeImputer rejects constant columns when their fitted
+                # bounds are equal. Keep the observed value as the lower bound
+                # and open the interval by one representable float.
+                upper = np.where(
+                    upper <= lower,
+                    np.nextafter(lower, np.inf),
+                    upper,
+                )
                 self.imputer_.set_params(min_value=lower, max_value=upper)
             imputed = self.imputer_.fit_transform(expanded)
             self.scaler_ = _numeric_scaler(self.scale)
@@ -985,6 +1029,7 @@ def build_benchmark_pipeline(
     steps.extend([
             ("preprocess", preprocessor),
             *([] if job.encoder_architecture == "none" else [("autoencoder", _build_autoencoder(job, random_state, config_options=autoencoder_options))]),
+            ("constant_features", ConstantFeatureFilter()),
             (
                 "correlation_filter",
                 CorrelationFilter(
@@ -1110,19 +1155,36 @@ def infer_column_types(
     """Infer column groups, honoring explicit domain types from benchmark config.
 
     CSV readers commonly parse binary and ordinal clinical fields as numeric.
-    Configured categorical columns therefore take precedence over pandas dtype.
+    Configured categorical columns therefore take precedence over pandas dtype,
+    except for binary numeric indicators, which must remain single columns.
     Any selected columns not declared categorical retain dtype-based inference.
     """
+    def is_binary_numeric(column: str) -> bool:
+        values = df[column].dropna()
+        if values.empty or values.nunique() > 2:
+            return False
+        converted = pd.to_numeric(values, errors="coerce")
+        return converted.notna().all()
+
     if categorical_columns is not None:
         configured = set(categorical_columns)
         categorical = [
             col for col in df.columns
-            if col in configured or str(df[col].dtype) in {"object", "category", "bool"}
+            if (
+                (col in configured and not is_binary_numeric(col))
+                or (
+                    str(df[col].dtype) in {"object", "category"}
+                    and not is_binary_numeric(col)
+                )
+            )
         ]
         categorical_set = set(categorical)
         numeric = [col for col in df.columns if col not in categorical_set]
         return numeric, categorical
-    categorical = df.select_dtypes(include=["object", "category", "bool"]).columns
+    categorical = [
+        col for col in df.select_dtypes(include=["object", "category"]).columns
+        if not is_binary_numeric(col)
+    ]
     numeric = [col for col in df.columns if col not in set(categorical)]
     return numeric, list(categorical)
 

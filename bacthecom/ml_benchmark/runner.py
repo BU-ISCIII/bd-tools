@@ -74,6 +74,40 @@ def _feature_selection_cache_dir(config: BenchmarkConfig) -> str:
     return str(get_output_dir(config) / "feature_selection_cache")
 
 
+def _resolve_categorical_columns(
+    data_config: dict[str, Any], data_path: Path, config_path: Path
+) -> list[str] | None:
+    """Load predictor categorical types from the preprocessing feature report."""
+    source = data_config.get("categorical_columns_source")
+    if source not in {"auto", True}:
+        return data_config.get("categorical_columns")
+
+    report_value = data_config.get("feature_categories_csv", "auto")
+    if report_value == "auto":
+        report_path = data_path.parent / "report" / "tables" / "feature_categories.csv"
+    else:
+        report_path = Path(str(report_value))
+        if not report_path.is_absolute():
+            report_path = config_path.parent / report_path
+    if not report_path.is_file():
+        raise FileNotFoundError(
+            "Dynamic categorical-column source was enabled, but the feature "
+            f"category report was not found: {report_path}"
+        )
+
+    categories = pd.read_csv(report_path, usecols=["feature", "type", "is_predictor"])
+    predictor = categories["is_predictor"].astype("string").str.casefold().eq("true")
+    # Binary predictors are already represented by one indicator column in
+    # the preprocessed cohort (for example demencia: 0/1). Only genuine
+    # multi-level categorical predictors should enter one-hot encoding.
+    categorical_types = {"categorical"}
+    columns = categories.loc[
+        predictor & categories["type"].astype("string").str.casefold().isin(categorical_types),
+        "feature",
+    ].dropna().astype(str).str.strip()
+    return [column for column in columns.tolist() if column]
+
+
 def _feature_selection_cache_key(job: BenchmarkJob) -> str:
     # Deliberately excludes feature_set.name/max_features so top-N caps reuse
     # the same train-fitted SHAP-RFECV ranking.
@@ -732,6 +766,7 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
                 "preprocessing_audit/audit.json",
                 "preprocessing_audit/missingness_by_feature.csv",
                 "preprocessing_audit/missingness_by_partition.csv",
+                "preprocessing_audit/constant_features.csv",
                 "preprocessing_audit/correlation_matrix.csv",
                 "preprocessing_audit/correlation_pairs.csv",
                 "preprocessing_audit/correlated_features_dropped.csv",
@@ -918,6 +953,9 @@ def _prepare_job_data(config: BenchmarkConfig, job: BenchmarkJob) -> Dict[str, A
             data_path = config_relative_path
     from bacthecom.episode_identity import add_episode_id
     df = pd.read_csv(data_path, dtype={"record_id": str, "episode_id": str}, low_memory=False)
+    data_config["categorical_columns"] = _resolve_categorical_columns(
+        data_config, data_path, config.path
+    )
     # Preprocessing SQLite exports retain the source ``centro`` code, while the
     # benchmark identity contract uses the short hospital label. Derive the
     # canonical label before constructing episode_id or applying centre filters.
@@ -932,7 +970,14 @@ def _prepare_job_data(config: BenchmarkConfig, job: BenchmarkJob) -> Dict[str, A
     if "record_id" in df or "episode_id" in df:
         df = add_episode_id(df, required=True)
     rows_before_hospital_filter = len(df)
-    hospital_column = data_config.get("hospital_column") or ("hospital" if "hospital" in df.columns else data_config.get("centro_column", config.split.cohort_column))
+    # Preprocessing cohorts use ``centro`` as the hospital identifier.  Prefer
+    # the explicitly configured source column over the optional canonical
+    # ``hospital`` column, which may be present but empty in newer exports.
+    hospital_column = (
+        data_config.get("hospital_column")
+        or data_config.get("centro_column")
+        or ("hospital" if "hospital" in df.columns else config.split.cohort_column)
+    )
     hospital_filter = str(data_config.get("hospital_filter") or "all").strip()
     if hospital_filter.casefold() != "all":
         if hospital_column not in df.columns:
@@ -940,9 +985,23 @@ def _prepare_job_data(config: BenchmarkConfig, job: BenchmarkJob) -> Dict[str, A
                 f"Cannot filter hospital '{hospital_filter}': column "
                 f"'{hospital_column}' is missing from {data_path}."
             )
+        # ``centro`` retains source labels (HURS, HURyC, HUVH, ...), while
+        # the optional canonical ``hospital`` column uses rs/ryc/vh/....
+        # Apply the alias map only to the canonical column.
+        filter_value = hospital_filter.casefold()
+        if hospital_column.casefold() != "centro":
+            filter_value = {
+                "hurs": "rs",
+                "huryc": "ryc",
+                "husc": "sc",
+                "h set": "sc",
+                "h u v h": "vh",
+                "huvh": "vh",
+                "huvr": "vr",
+            }.get(filter_value, filter_value)
         hospital_mask = (
             df[hospital_column].astype("string").str.strip().str.casefold()
-            == hospital_filter.casefold()
+            == filter_value
         ).fillna(False)
         df = df.loc[hospital_mask].copy()
         if df.empty:
@@ -1495,6 +1554,7 @@ def _build_and_write_audit(
 ) -> Dict[str, Any]:
     preprocess = final_estimator.named_steps["preprocess"]
     encoder = final_estimator.named_steps.get("autoencoder")
+    constant_filter = final_estimator.named_steps["constant_features"]
     correlation_filter = final_estimator.named_steps["correlation_filter"]
     feature_selection = final_estimator.named_steps["feature_selection"]
 
@@ -1518,6 +1578,10 @@ def _build_and_write_audit(
         transformed_train = _as_dataframe(
             encoder.transform(transformed_train), encoder.get_feature_names_out()
         )
+    transformed_train = _as_dataframe(
+        constant_filter.transform(transformed_train),
+        constant_filter.get_feature_names_out(),
+    )
     # Ask the fitted transformers for their names one step at a time. An
     # imbalanced-learn pipeline may have samplers before ``preprocess``;
     # samplers such as SMOTENC do not implement get_feature_names_out(), so
@@ -1527,6 +1591,9 @@ def _build_and_write_audit(
         if encoder is not None
         else preprocess.get_feature_names_out().tolist()
     )
+    transformed_feature_names = constant_filter.get_feature_names_out(
+        transformed_feature_names
+    ).tolist()
     correlated_feature_names = correlation_filter.get_feature_names_out(
         transformed_feature_names
     ).tolist()
@@ -1711,6 +1778,11 @@ def _build_and_write_audit(
                 "dropped_count": len(correlation_filter.dropped_features_),
                 "dropped_features": correlation_filter.dropped_features_,
             },
+            "constant_features": {
+                "dropped_count": len(constant_filter.constant_features_),
+                "dropped_features": constant_filter.constant_features_,
+                "file": "preprocessing_audit/constant_features.csv",
+            },
             "feature_selection": {
                 "strategy": job.feature_set.strategy,
                 "max_features": job.feature_set.max_features,
@@ -1773,6 +1845,7 @@ def _build_and_write_audit(
             "imputation_report": "imputation_report.csv",
             "correlation_matrix": "correlation_matrix.csv",
             "correlation_pairs": "correlation_pairs.csv",
+            "constant_features": "preprocessing_audit/constant_features.csv",
             "shap_rfecv_history": "shap_rfecv_history.csv",
             "shap_rfecv_selected_features": "shap_rfecv_selected_features.csv",
             "preprocessing_audit": "preprocessing_audit/audit.json",

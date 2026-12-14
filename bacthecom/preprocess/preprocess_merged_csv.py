@@ -1189,6 +1189,18 @@ def preprocess_csv(input_path: Path, output_path: Path, config: dict[str, Any], 
     clinical = pd.concat([clinical, admission], axis=1)
     predictors = pd.concat([predictors, clinical], axis=1)
     full = pd.concat([full, clinical], axis=1)
+    # Keep the same CBC indices and current-hemoculture Gram flags as the
+    # SQLite path. Raw microorganism text is used here before it is excluded.
+    # Import lazily to avoid a module cycle: preprocess_pipeline imports the
+    # CSV-specific organism resolver, while this path reuses its shared flags.
+    try:
+        from preprocess_pipeline import add_derived_features
+    except ImportError:
+        from .preprocess_pipeline import add_derived_features
+    derived = add_derived_features(pd.concat([predictors, frame], axis=1), config)
+    derived_columns = ["NLR", "PLR", "SII", "GNB_infection", "nonGNB_infection"]
+    predictors = pd.concat([predictors, derived[derived_columns]], axis=1)
+    full = pd.concat([full, derived[derived_columns]], axis=1)
     # Explicitly document the two binary source mappings used in clinical review.
     binary_encoding_audit = {}
     for column in ("inmunosupresion", "sonda_urinaria"):
@@ -1221,6 +1233,7 @@ def preprocess_csv(input_path: Path, output_path: Path, config: dict[str, Any], 
     identifiers.insert(0, "row_number", np.arange(len(frame)))
     identifiers["patient_group"] = frame["hospital"] + ":" + frame["record_id"]
     generated = list(dict.fromkeys([*predictor_drugs, *predictor_microbiology, *predictor_history, *clinical,
+                                   "NLR", "PLR", "SII", "GNB_infection", "nonGNB_infection",
                                    *[c for c in encoded if c not in frame]]))
     binary = [c for c in generated if c in predictors and not c.endswith(("_slots", "_dias", "_counts")) and
               c not in {"prev_infec_num_slots", "carga_dispositivos", "prev_infec_dias_desde_ultima", "prev_antib_dias_desde_ultimo", "prev_antib_num_exposiciones", "prev_antib_num_familias"}]
@@ -1278,6 +1291,15 @@ def preprocess_csv(input_path: Path, output_path: Path, config: dict[str, Any], 
     outcomes.to_csv(output_path.with_name(f"{output_path.stem}_outcomes.csv"), index=False)
     full.to_csv(output_path, index=False)
     filtered.to_csv(output_path.with_name(f"{output_path.stem}_filtered.csv"), index=False)
+    # Keep the same optional admission-area exports as the SQLite pipeline.
+    # Import lazily to avoid a module-level circular import.
+    from preprocess_pipeline import export_admission_stratified_outputs
+    export_admission_stratified_outputs(
+        serializable=full,
+        filtered=filtered,
+        output_path=output_path,
+        config=config,
+    )
     identifiers.to_csv(output_path.with_name(f"{output_path.stem}_identifiers.csv"), index=False)
     for name, contents in [("schema", schema), ("audit", audit)]:
         output_path.with_name(f"{output_path.stem}_{name}.json").write_text(json.dumps(contents, indent=2, ensure_ascii=False), encoding="utf-8")

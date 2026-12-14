@@ -12,6 +12,7 @@ try:
     import yaml
 except ImportError:  # pragma: no cover
     yaml = None
+
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -103,6 +104,64 @@ def microbiology_options(config: dict[str, Any]) -> dict[str, Any]:
 
 def merged_csv_options(config: dict[str, Any]) -> dict[str, Any]:
     return config.get("merged_csv", {}) or {}
+
+
+def _numeric_feature(frame: pd.DataFrame, column: str) -> pd.Series:
+    if column not in frame.columns:
+        return pd.Series(np.nan, index=frame.index, dtype=float)
+    return pd.to_numeric(frame[column], errors="coerce")
+
+
+def add_inflammatory_indices(frame: pd.DataFrame) -> pd.DataFrame:
+    """Add NLR, PLR and SII while preserving missingness."""
+    result = frame.copy()
+    neutrophils = _numeric_feature(result, "neutrofilos")
+    lymphocytes = _numeric_feature(result, "linfocitos")
+    platelets = _numeric_feature(result, "plaquetas")
+    valid = lymphocytes.gt(0) & neutrophils.ge(0) & platelets.ge(0)
+    result["NLR"] = (neutrophils / lymphocytes).where(valid)
+    result["PLR"] = (platelets / lymphocytes).where(valid)
+    # BACTHECOM CBC values are conventionally supplied as cells/uL;
+    # calculate SII in 10^9/L units.
+    result["SII"] = (
+        (platelets / 1000.0) * (neutrophils / 1000.0) / (lymphocytes / 1000.0)
+    ).where(valid)
+    return result
+
+
+def add_gram_infection_flags(
+    frame: pd.DataFrame, config: dict[str, Any]
+) -> pd.DataFrame:
+    """Recode current hemoculture organisms using YAML-configured vocabularies."""
+    result = frame.copy()
+    microbiology = microbiology_options(config)
+    negative_tokens = tuple(
+        normalize_text(value)
+        for value in microbiology.get("gram_negative_microorganisms", [])
+    )
+    non_negative_tokens = tuple(
+        normalize_text(value)
+        for value in microbiology.get("non_gnb_microorganisms", [])
+    )
+    values = pd.Series("", index=result.index, dtype="string")
+    observed = pd.Series(False, index=result.index)
+    for column in ("microorganismo", "microorganismo_recoded", "organism_list"):
+        if column not in result.columns:
+            continue
+        current = result[column].astype("string").fillna("").str.strip()
+        values = values + " " + current.map(normalize_text)
+        observed |= current.ne("")
+    gram_negative = values.map(lambda value: any(token in value for token in negative_tokens))
+    non_gnb = values.map(lambda value: any(token in value for token in non_negative_tokens))
+    known = observed & (gram_negative | non_gnb)
+    result["GNB_infection"] = gram_negative.astype(float).where(known)
+    result["nonGNB_infection"] = non_gnb.astype(float).where(known)
+    return result
+
+
+def add_derived_features(frame: pd.DataFrame, config: dict[str, Any]) -> pd.DataFrame:
+    """Apply shared laboratory and hemoculture-derived predictors."""
+    return add_gram_infection_flags(add_inflammatory_indices(frame), config)
 
 
 def classify_microorganism(value: Any) -> str:
@@ -245,6 +304,15 @@ def default_config() -> dict[str, Any]:
             "episode_keys": ADMISSION_KEYS,
             "hemoculture_pre_admission_buffer_days": HEMOCULTURE_PRE_ADMISSION_BUFFER_DAYS,
         },
+        "stratify_admission": {
+            "enabled": False,
+            "column": "area_hosp",
+            "categories": {
+                "uci": ["uci"],
+                "urgencias": ["urgencias"],
+                "general": ["general"],
+            },
+        },
         "targets": {
             "early_mortality": {
                 "windows_days": [7, 14, 30],
@@ -263,6 +331,7 @@ def default_config() -> dict[str, Any]:
             ],
         },
         "features": {
+            "use_tto_empirico": False,
             "laboratory": {
                 "transform": "log1p_selected",
                 "log1p_columns": [],
@@ -289,11 +358,13 @@ def default_config() -> dict[str, Any]:
                 "fecha_nacimiento",
                 "age_at_admission",
                 "age_at_hemoculture",
+                "tto_empirico_antimicrobiano",
                 "tipo_cancer",
                 "tipo_hepatopatia",
                 "causa_inmunosupresion",
                 "clasificacion_quemadura",
                 "duracion_sintoma",
+                "prolonged_symptoms",
                 "laboratorio_n_rows",
                 "fecha_alta",
                 "fecha_mortalidad",
@@ -483,6 +554,221 @@ def choose_lab_transform_columns(lab_columns: list[str], config: dict[str, Any])
     if transform == "log1p_selected":
         return explicit_log & set(lab_columns), explicit_skip
     raise ValueError(f"Unsupported laboratory transform: {transform}")
+
+
+def load_laboratory_reference_ranges(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Load the compact hospital/date/feature reference-interval table."""
+    if "_laboratory_reference_ranges" in config:
+        return config["_laboratory_reference_ranges"]
+    path_value = config.get("features", {}).get("laboratory", {}).get("reference_intervals_path")
+    if not path_value or yaml is None:
+        return []
+    configured = Path(str(path_value))
+    candidates = [configured]
+    if not configured.is_absolute():
+        candidates.extend([
+            Path.cwd() / configured,
+            ROOT_DIR.parents[3] / configured,
+        ])
+    path = next((candidate for candidate in candidates if candidate.exists()), None)
+    if path is None:
+        raise FileNotFoundError(f"Laboratory reference intervals not found: {path_value}")
+    with path.open("r", encoding="utf-8") as handle:
+        payload = yaml.safe_load(handle) or {}
+    ranges = payload.get("ranges", [])
+    if isinstance(ranges, dict):
+        # Compact representation: hospital -> feature -> interval rows.
+        # Proxies are expanded here so the rest of the pipeline uses one
+        # simple hospital/date/feature lookup structure.
+        proxies = payload.get("proxies", {}) or {}
+        expanded: list[dict[str, Any]] = []
+
+        def add_hospital(hospital: str, feature_map: dict[str, Any]) -> None:
+            for feature, entries in feature_map.items():
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    periods = entry.get("periods") or [entry.get("period", entry.get("year_month"))]
+                    for period in periods:
+                        expanded.append({
+                            "hospital": hospital,
+                            "feature": feature,
+                            "year_month": period,
+                            "limits": entry.get("limits"),
+                            "sex": entry.get("sex", "both"),
+                            "age": entry.get("age"),
+                        })
+
+        for hospital, feature_map in ranges.items():
+            if hospital in proxies:
+                continue
+            add_hospital(hospital, feature_map)
+        for hospital, proxy in proxies.items():
+            # The compact YAML accepts either the legacy shorthand
+            # ``RS: HURYC`` or the auditable form
+            # ``RS: {hospital: HURYC, reason: ...}``.
+            source_hospital = (
+                proxy.get("hospital") if isinstance(proxy, dict) else proxy
+            )
+            if source_hospital in ranges:
+                add_hospital(hospital, ranges[source_hospital])
+        ranges = expanded
+    if not isinstance(ranges, list):
+        raise ValueError(f"Laboratory reference intervals must contain a 'ranges' list or mapping: {path}")
+    config["_laboratory_reference_ranges"] = [entry for entry in ranges if isinstance(entry, dict)]
+    return config["_laboratory_reference_ranges"]
+
+
+def laboratory_reference_thresholds(
+    frame: pd.DataFrame,
+    source: str,
+    config: dict[str, Any],
+    side: str,
+) -> tuple[pd.Series, pd.Series]:
+    """Return row-specific limits and whether a reference interval matched."""
+    ranges = load_laboratory_reference_ranges(config)
+    nan = pd.Series(np.nan, index=frame.index, dtype=float)
+    matched = pd.Series(False, index=frame.index, dtype=bool)
+    if not ranges:
+        return nan, matched
+
+    aliases = {
+        "huvr": "HUVR",
+        "hurs": "RS",
+        "rs": "RS",
+        "huryc": "HURYC",
+        "ryc": "HURYC",
+        "huvh": "HUVH",
+        "husc": "HUSC",
+    }
+    hospitals = frame.get("centro", pd.Series("", index=frame.index)).astype("string").str.strip().str.casefold()
+    hospitals = hospitals.map(lambda value: "" if pd.isna(value) else aliases.get(value, value.upper()))
+    dates = pd.to_datetime(frame.get("fecha_ingreso", pd.Series(pd.NaT, index=frame.index)), errors="coerce")
+    sex_numeric = frame.get("__sexo_for_anemia", pd.Series(np.nan, index=frame.index))
+    sexes = sex_numeric.map({0: "female", 1: "male"})
+    ages = pd.to_numeric(frame.get("__age_for_laboratory", pd.Series(np.nan, index=frame.index)), errors="coerce")
+    target = pd.Series(np.nan, index=frame.index, dtype=float)
+
+    usable = [r for r in ranges if r.get("hospital") and r.get("feature") == source]
+    for idx in frame.index:
+        hospital = hospitals.loc[idx]
+        date = dates.loc[idx]
+        if not hospital or pd.isna(date):
+            continue
+        age = ages.loc[idx]
+        sex = sexes.loc[idx]
+        candidates = []
+        for entry in usable:
+            if str(entry.get("hospital")).casefold() != str(hospital).casefold():
+                continue
+            period = entry.get("year_month") or []
+            if len(period) != 2 or date < pd.Timestamp(period[0]) or date > pd.Timestamp(period[1]):
+                continue
+            entry_sex = str(entry.get("sex", "both")).casefold()
+            if entry_sex not in {"both", "female", "male"}:
+                continue
+            if entry_sex != "both" and (pd.isna(sex) or entry_sex != sex):
+                continue
+            age_range = entry.get("age")
+            if age_range is not None:
+                if pd.isna(age) or len(age_range) != 2:
+                    continue
+                lower_age, upper_age = age_range
+                if lower_age is not None and age < float(lower_age):
+                    continue
+                if upper_age is not None and age > float(upper_age):
+                    continue
+            limits = entry.get("limits") or [None, None]
+            if len(limits) != 2:
+                continue
+            if age_range is not None:
+                lower_age = float(age_range[0]) if age_range[0] is not None else -999.0
+                upper_age = float(age_range[1]) if age_range[1] is not None else 999.0
+                age_width = upper_age - lower_age
+            else:
+                age_width = 1_000_000.0
+            specificity = (entry_sex != "both", age_range is not None, -age_width)
+            candidates.append((specificity, limits))
+        if not candidates:
+            continue
+        limits = sorted(candidates, key=lambda item: item[0], reverse=True)[0][1]
+        threshold = pd.to_numeric(
+            limits[0 if side == "lower" else 1], errors="coerce"
+        )
+        # YAML retains source units. Convert only the selected threshold to
+        # the current laboratory-frame scale; the source values in YAML are
+        # never rewritten. Hospital overrides take precedence over defaults.
+        scale_config = config.get("features", {}).get("laboratory", {}).get(
+            "reference_interval_scales", {}
+        ) or {}
+        scale = (scale_config.get("default", {}) or {}).get(source, 1)
+        hospital_scales = (scale_config.get("hospitals", {}) or {}).get(hospital, {}) or {}
+        scale = hospital_scales.get(source, scale)
+        threshold *= float(scale)
+        target.loc[idx] = threshold
+        matched.loc[idx] = True
+    return target, matched
+
+
+def create_laboratory_binary_features(
+    frame: pd.DataFrame,
+    config: dict[str, Any],
+) -> tuple[pd.DataFrame, dict[str, dict[str, Any]]]:
+    """Create configured clinical flags from untransformed laboratory values."""
+    rules = config.get("features", {}).get("laboratory", {}).get("binary_features", []) or []
+    result = frame.copy()
+    descriptions: dict[str, dict[str, Any]] = {}
+    for rule in rules:
+        source = str(rule["original"])
+        target = str(rule["new_feature"])
+        values = _numeric_feature(result, source)
+        condition = str(rule.get("condition", "lt")).lower()
+        use_reference = bool(
+            rule.get(
+                "use_reference_interval",
+                config.get("features", {}).get("laboratory", {}).get("use_reference_intervals", False),
+            )
+        )
+        reference_side = "lower" if condition in {"lt", "le", "sex_lt", "sex_le"} else "upper"
+        reference_threshold, reference_matched = laboratory_reference_thresholds(
+            result, source, config, reference_side
+        ) if use_reference else (
+            pd.Series(np.nan, index=result.index, dtype=float),
+            pd.Series(False, index=result.index, dtype=bool),
+        )
+        # Map each row independently so pooled and hospital-scoped runs use
+        # the same interval lookup. There is deliberately no configured
+        # numerical fallback: an unavailable interval yields a missing flag.
+        if condition.startswith("sex_"):
+            sex_condition = condition.removeprefix("sex_")
+            if sex_condition not in {"lt", "le", "gt", "ge"}:
+                raise ValueError(f"Unsupported sex-specific laboratory condition: {condition}")
+            threshold = pd.Series(np.nan, index=result.index, dtype=float)
+            threshold = threshold.mask(reference_matched, reference_threshold)
+            sex_comparisons = {
+                "lt": values.lt(threshold), "le": values.le(threshold),
+                "gt": values.gt(threshold), "ge": values.ge(threshold),
+            }
+            flag = sex_comparisons[sex_condition].where(threshold.notna(), np.nan)
+        else:
+            threshold = reference_threshold
+            comparisons = {
+                "lt": values.lt(threshold), "le": values.le(threshold),
+                "gt": values.gt(threshold), "ge": values.ge(threshold),
+            }
+            if condition not in comparisons:
+                raise ValueError(f"Unsupported laboratory binary condition: {condition}")
+            flag = comparisons[condition].where(threshold.notna(), np.nan)
+        result[target] = flag.where(values.notna(), np.nan).astype(float)
+        descriptions[target] = {
+            "original": source, "condition": condition,
+            "threshold_source": "reference_interval" if use_reference else "configured",
+            "reference_interval": use_reference,
+            "priority": rule.get("priority"),
+        }
+    return result, descriptions
 
 
 def oxygen_saturation_threshold(values: pd.Series, config: dict[str, Any]) -> float:
@@ -1292,29 +1578,76 @@ def preprocess_laboratorio(tables: dict[str, pd.DataFrame], metadata: dict[str, 
             "reason": rule.get("reason"),
         })
 
+    negative_to_nan = config.get("features", {}).get("laboratory", {}).get("negative_values_to_nan", True)
+    if negative_to_nan:
+        for column in lab_columns:
+            df.loc[df[column] < 0, column] = np.nan
+
+    # Sex is only used for the sex-specific haemoglobin threshold and is not
+    # carried into the laboratory feature aggregation.
+    patient = clean_missing_values(tables.get("paciente", pd.DataFrame()))
+    if {"record_id", "sexo"}.issubset(patient.columns):
+        patient_columns = ["record_id", "sexo"]
+        age_column = next((column for column in ["edad", "age"] if column in patient.columns), None)
+        if age_column:
+            patient_columns.append(age_column)
+        sex_map = patient[patient_columns].copy()
+        sex_map["__sexo_for_anemia"] = sex_map["sexo"].map(normalize_sex)
+        aggregations = {"__sexo_for_anemia": first_notna}
+        if age_column:
+            sex_map["__age_for_laboratory"] = pd.to_numeric(sex_map[age_column], errors="coerce")
+            aggregations["__age_for_laboratory"] = first_notna
+        elif "fecha_nacimiento" in patient.columns:
+            birth_map = patient[["record_id", "fecha_nacimiento"]].copy()
+            birth_map["__birth_date_for_laboratory"] = pd.to_datetime(
+                birth_map["fecha_nacimiento"], errors="coerce"
+            )
+            birth_map = birth_map.groupby("record_id", as_index=False, dropna=False)[
+                "__birth_date_for_laboratory"
+            ].agg(first_notna)
+            df = df.merge(birth_map, on="record_id", how="left", validate="many_to_one")
+            age_years = (df["fecha_ingreso"] - df["__birth_date_for_laboratory"]).dt.days / 365.2425
+            df["__age_for_laboratory"] = np.floor(age_years).where(
+                df["__birth_date_for_laboratory"].notna()
+            )
+        sex_map = sex_map.groupby("record_id", as_index=False, dropna=False).agg(aggregations)
+        df = df.merge(sex_map, on="record_id", how="left", validate="many_to_one")
+    else:
+        df["__sexo_for_anemia"] = np.nan
+        df["__age_for_laboratory"] = np.nan
+    df, laboratory_binary_descriptions = create_laboratory_binary_features(df, config)
+
     # Laboratory transformations are now config-driven.
     # By default, raw values are preserved for tree-based models; selected skewed
     # biomarkers can be log1p-transformed through preprocess_bacthecom.yml.
     log1p_columns, _skip_columns = choose_lab_transform_columns(lab_columns, config)
-    negative_to_nan = config.get("features", {}).get("laboratory", {}).get("negative_values_to_nan", True)
     for column in lab_columns:
-        if negative_to_nan:
-            df.loc[df[column] < 0, column] = np.nan
         if column in log1p_columns:
             df[column] = np.log1p(df[column])
 
     # Keep one normalized value per lab feature. Do not create *_mean / *_max
     # features and do not add laboratorio_n_rows; those summaries are not
     # meaningful for this mortality model.
-    result = df.groupby(ADMISSION_KEYS, as_index=False, dropna=False).agg(
-        {column: first_notna for column in lab_columns}
-    )
+    binary_columns = list(laboratory_binary_descriptions)
+    aggregation = {column: first_notna for column in lab_columns}
+    aggregation.update({column: "max" for column in binary_columns})
+    result = df.groupby(ADMISSION_KEYS, as_index=False, dropna=False).agg(aggregation)
     log = finalize_log(table_name="laboratorio", input_df=source, output_df=result, merge_keys=ADMISSION_KEYS)
     attach_metadata(log, metadata)
     log.metadata["hospital_specific_laboratory_corrections"] = {
         "rules": corrections,
         "policy": "Only the outstanding HUVH CRP correction is applied (multiply by 10) before aggregation and numeric export; v4 SQLite laboratory values are otherwise used as supplied.",
     }
+    log.metadata["laboratory_binary_features"] = laboratory_binary_descriptions
+    if binary_columns:
+        add_change(
+            log, "created_variables",
+            source=sorted({details["original"] for details in laboratory_binary_descriptions.values()}),
+            target=binary_columns,
+            how="derive missing-preserving clinical laboratory flags before configured log transformations and aggregate each flag with max across laboratory rows",
+            variable_type="binary",
+            descriptions={name: str(details) for name, details in laboratory_binary_descriptions.items()},
+        )
     add_change(
         log,
         "transformed_variables",
@@ -1728,10 +2061,28 @@ def preprocess_antibiotics(
     if source is None or infection is None or source.empty or infection.empty:
         log = finalize_log(table_name="tto_antimicrobiano", input_df=source if source is not None else result, output_df=result, merge_keys=ADMISSION_KEYS)
         attach_metadata(log, metadata)
+        log.validation_checks.append("empirical_treatment_source_unavailable:zero_filled_features")
         return validate_result(PreprocessResult(result, log))
 
     tx = clean_missing_values(source.copy())
     inf = clean_missing_values(infection.copy())
+    required_treatment_columns = {
+        "episode_id", "tipo_tratamiento", "antimicrobiano", "atc",
+        "fecha_inicio", "numero_tratamiento",
+        "dosis", "via_administracion",
+    }
+    missing_treatment_columns = sorted(required_treatment_columns - set(tx.columns))
+    required_infection_columns = {"episode_id", "record_id", "fecha_ingreso", "fecha_cultivo"}
+    missing_infection_columns = sorted(required_infection_columns - set(inf.columns))
+    if missing_treatment_columns or missing_infection_columns:
+        log = finalize_log(table_name="tto_antimicrobiano_empirico", input_df=source, output_df=result, merge_keys=ADMISSION_KEYS)
+        attach_metadata(log, metadata)
+        if missing_treatment_columns:
+            log.validation_checks.append(f"missing_treatment_columns:{','.join(missing_treatment_columns)}")
+        if missing_infection_columns:
+            log.validation_checks.append(f"missing_infection_columns:{','.join(missing_infection_columns)}")
+        log.validation_checks.append("empirical_treatment_source_invalid:zero_filled_features")
+        return validate_result(PreprocessResult(result, log))
     inf["fecha_ingreso"] = pd.to_datetime(inf["fecha_ingreso"], errors="coerce")
     inf["fecha_cultivo"] = pd.to_datetime(inf["fecha_cultivo"], errors="coerce")
 
@@ -1843,6 +2194,228 @@ def preprocess_antibiotics(
     return validate_result(PreprocessResult(result, log))
 
 
+def _empirical_interval_hours(value: Any) -> float:
+    """Convert common interval representations to hours."""
+    if pd.isna(value):
+        return np.nan
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+    text = normalize_text(value)
+    if not text:
+        return np.nan
+    match = re.search(r"(\d+(?:[.,]\d+)?)", text)
+    if match is None:
+        return np.nan
+    number = float(match.group(1).replace(",", "."))
+    if "min" in text:
+        return number / 60.0
+    if "sem" in text or "week" in text:
+        return number * 24.0 * 7.0
+    if "dia" in text or "day" in text:
+        return number * 24.0
+    return number
+
+
+def _empirical_family_mapping(config: dict[str, Any]) -> dict[str, str]:
+    """Build the normalized drug-to-broad-family map from the YAML config."""
+    settings = merged_csv_options(config)
+    groups = settings.get("antibiotic_family_groups", {})
+    aliases = settings.get("antibiotic_aliases", {})
+    mapping: dict[str, str] = {}
+    for entry in config.get("domain", {}).get("antimicrobial_groups", []):
+        if len(entry) < 3:
+            continue
+        source_name, family, english = entry
+        broad = groups.get(family, family)
+        for name in (source_name, english):
+            if name and str(name).lower() != "null":
+                normalized = aliases.get(slug(name), slug(name))
+                mapping[normalized] = broad
+    for family, broad in groups.items():
+        mapping[aliases.get(slug(family), slug(family))] = broad
+    return mapping
+
+
+def use_empirical_treatment_features(config: dict[str, Any]) -> bool:
+    """Return the explicit YAML switch controlling empirical-treatment features."""
+    value = config.get("use_tto_empirico")
+    if value is None:
+        value = config.get("features", {}).get("use_tto_empirico", False)
+    if not isinstance(value, bool):
+        raise ValueError("use_tto_empirico must be a YAML boolean (true or false)")
+    return value
+
+
+def _empirical_family_dummy_columns(config: dict[str, Any]) -> list[str]:
+    """Return stable ML dummy columns for the configured empirical families."""
+    settings = merged_csv_options(config)
+    configured = settings.get("antibiotic_family_groups", {})
+    families: list[str] = []
+    for family in configured.values():
+        family = str(family).strip()
+        if family and family not in families:
+            families.append(family)
+    if "Otros_no_clasificados" not in families:
+        families.append("Otros_no_clasificados")
+    return [f"tto_empirico_{family}" for family in families]
+
+
+EMPIRICAL_ROUTE_DUMMY_NAMES = [
+    "oral",
+    "intravenosa",
+]
+
+
+def _empirical_route(value: Any) -> str:
+    """Normalize empirical administration routes to stable ML categories."""
+    text = normalize_text(value)
+
+    tokens = set(text.split())
+    if tokens.intersection({"oral", "enteral", "po"}):
+        return "oral"
+    if any(token in text for token in ("intraven", "endoven", "parenter", "perf")) \
+            or re.search(r"(^| )iv($| )", text):
+        return "intravenosa"
+
+
+
+def preprocess_empirical_treatment(
+    tables: dict[str, pd.DataFrame],
+    infection_result: PreprocessResult,
+    metadata: dict[str, str],
+    config: dict[str, Any],
+) -> PreprocessResult:
+    """Create one empirical-treatment feature row per selected episode.
+
+    Only empirical treatments starting on t0, t+1 or t+2 relative to the
+    episode's selected hemoculture are eligible. The first eligible treatment
+    is retained, while the multi-treatment features summarize all eligible
+    treatment rows for the episode.
+    """
+    selected = infection_result.df[ADMISSION_KEYS].drop_duplicates().copy()
+    result = selected.copy()
+    result["dias_tto_empirico"] = np.nan
+    result["tto_empirico_yes_no"] = 0
+    result["tto_empirico_antimicrobiano"] = pd.NA
+    result["tto_empirico_multi_dosis"] = 0
+    result["tto_empirico_multi_type"] = 0
+    result["tto_empirico_multi_count"] = 0
+    empirical_dummy_columns = _empirical_family_dummy_columns(config)
+    for column in empirical_dummy_columns:
+        result[column] = 0
+    empirical_route_dummy_columns = [
+        f"tto_empirico_via_{route}" for route in EMPIRICAL_ROUTE_DUMMY_NAMES
+    ]
+    for column in empirical_route_dummy_columns:
+        result[column] = 0
+
+    source = tables.get("tto_antimicrobiano")
+    infection = tables.get("episodio_infeccion")
+    if source is None or infection is None or source.empty or infection.empty:
+        log = finalize_log(
+            table_name="tto_antimicrobiano_empirico",
+            input_df=source if source is not None else result,
+            output_df=result,
+            merge_keys=ADMISSION_KEYS,
+        )
+        attach_metadata(log, metadata)
+        return validate_result(PreprocessResult(result, log))
+
+    tx = clean_missing_values(source.copy())
+    inf = clean_missing_values(infection.copy())
+    inf["fecha_ingreso"] = pd.to_datetime(inf["fecha_ingreso"], errors="coerce")
+    inf["fecha_cultivo"] = pd.to_datetime(inf["fecha_cultivo"], errors="coerce")
+    links = inf.merge(
+        selected,
+        left_on=["record_id", "fecha_ingreso", "fecha_cultivo"],
+        right_on=["record_id", "fecha_ingreso", "fecha_hemocultivo"],
+        how="inner",
+    )[["episode_id", *ADMISSION_KEYS]].drop_duplicates()
+    if links.empty:
+        log = finalize_log(table_name="tto_antimicrobiano_empirico", input_df=source, output_df=result, merge_keys=ADMISSION_KEYS)
+        attach_metadata(log, metadata)
+        return validate_result(PreprocessResult(result, log))
+
+    tx = tx.merge(links, on="episode_id", how="inner")
+    tx = tx.loc[tx["tipo_tratamiento"].astype("string").str.strip().str.casefold().eq("empirico")].copy()
+    tx["fecha_inicio"] = pd.to_datetime(tx["fecha_inicio"], errors="coerce")
+    tx["fecha_hemocultivo"] = pd.to_datetime(tx["fecha_hemocultivo"], errors="coerce")
+    tx["day_offset"] = (
+        tx["fecha_inicio"].dt.normalize() - tx["fecha_hemocultivo"].dt.normalize()
+    ).dt.days
+    tx = tx.loc[tx["day_offset"].between(0, 2, inclusive="both")].copy()
+    if tx.empty:
+        log = finalize_log(table_name="tto_antimicrobiano_empirico", input_df=source, output_df=result, merge_keys=ADMISSION_KEYS)
+        attach_metadata(log, metadata)
+        return validate_result(PreprocessResult(result, log))
+
+    tx = tx.sort_values(
+        [*ADMISSION_KEYS, "fecha_inicio", "numero_tratamiento"],
+        kind="mergesort",
+    )
+    mapping = _empirical_family_mapping(config)
+    aliases = merged_csv_options(config).get("antibiotic_aliases", {})
+    atc_names = merged_csv_options(config).get("antibiotic_atc_names", {})
+
+    def treatment_family(row: pd.Series) -> str:
+        raw_name = str(row.get("antimicrobiano") or "")
+        normalized_name = aliases.get(slug(raw_name), slug(raw_name))
+        atc_name = atc_names.get(
+            str(row.get("atc") or "").strip().upper(), normalized_name
+        )
+        return mapping.get(atc_name, "Otros_no_clasificados")
+
+    tx["empirico_family"] = tx.apply(treatment_family, axis=1)
+    tx["empirico_route"] = tx["via_administracion"].map(_empirical_route)
+    tx["empirico_dose_key"] = (
+        tx["dosis"].map(normalize_text).replace("", "<MISSING>")
+    )
+
+    for keys, group in tx.groupby(ADMISSION_KEYS, sort=False, dropna=False):
+        first = group.iloc[0]
+        index = result.index
+        mask = pd.Series(True, index=index)
+        for key, value in zip(ADMISSION_KEYS, keys if isinstance(keys, tuple) else (keys,)):
+            mask &= result[key].eq(value)
+        target_index = result.index[mask]
+        if len(target_index) != 1:
+            continue
+        target = target_index[0]
+        result.at[target, "dias_tto_empirico"] = int(first["day_offset"]) + 1
+        result.at[target, "tto_empirico_yes_no"] = 1
+        result.at[target, "tto_empirico_antimicrobiano"] = first["empirico_family"]
+        for family in group["empirico_family"].dropna().unique():
+            dummy_column = f"tto_empirico_{family}"
+            if dummy_column in result.columns:
+                result.at[target, dummy_column] = 1
+        for route in group["empirico_route"].dropna().unique():
+            route_column = f"tto_empirico_via_{route}"
+            if route_column in result.columns:
+                result.at[target, route_column] = 1
+        result.at[target, "tto_empirico_multi_count"] = int(len(group))
+        result.at[target, "tto_empirico_multi_type"] = int(
+            group["empirico_family"].nunique(dropna=False) > 1
+        )
+        result.at[target, "tto_empirico_multi_dosis"] = int(
+            group.groupby("empirico_family", dropna=False)["empirico_dose_key"]
+            .nunique(dropna=False)
+            .gt(1)
+            .any()
+        )
+
+    log = finalize_log(table_name="tto_antimicrobiano_empirico", input_df=source, output_df=result, merge_keys=ADMISSION_KEYS)
+    attach_metadata(log, metadata)
+    add_change(
+        log,
+        "created_variables",
+        source=list(source.columns),
+        target=["dias_tto_empirico", "tto_empirico_yes_no", "tto_empirico_antimicrobiano", "tto_empirico_multi_dosis", "tto_empirico_multi_type", "tto_empirico_multi_count", *empirical_dummy_columns, *empirical_route_dummy_columns],
+        how="select empirical treatments starting on t0/t+1/t+2; create multi-hot antimicrobial-family and administration-route indicators; summarize family multiplicity and eligible treatment count",
+    )
+    log.validation_checks.append(f"empirical_treatment_feature_rows:{int((result['tto_empirico_yes_no'] == 1).sum())}")
+    return validate_result(PreprocessResult(result, log))
+
+
 def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str], config: dict[str, Any]) -> PreprocessResult:
     base = normalize_merge_key_dtypes(results["episodio_ingreso"].df.copy())
     input_df = base.copy()
@@ -1915,6 +2488,11 @@ def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str]
 
     base = base.drop(columns=["previous_readmission"], errors="ignore")
 
+    # Shared CBC-derived indices and current hemoculture Gram-class flags.
+    # This is done before configured drops so organism_list can support mixed
+    # cultures while the final modelling table retains only numeric flags.
+    base = add_derived_features(base, config)
+
     # Do not carry forward obsolete microorganism-count or last-organism
     # features from older SQLite exports.
     obsolete_history_columns = [
@@ -1930,15 +2508,6 @@ def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str]
             base["hipotermia_hipertermia"] = base[temperature_flags].max(axis=1)
     # ``centro`` is the canonical hospital identifier. Do not create a second
     # ``hospital`` alias in the exported table.
-    if "fecha_inicio_sintoma" in base.columns and "fecha_hemocultivo" in base.columns:
-        symptom_start = pd.to_datetime(base["fecha_inicio_sintoma"], errors="coerce")
-        hemoculture_date = pd.to_datetime(base["fecha_hemocultivo"], errors="coerce")
-        symptom_days = (hemoculture_date - symptom_start).dt.days
-        # Five or more full days of symptoms by the blood-culture date = 1.
-        # Keep the result missing when either date is unavailable.
-        base["prolonged_symptoms"] = symptom_days.ge(5).astype(float).where(
-            symptom_start.notna() & hemoculture_date.notna()
-        )
     if "hospit_mes_previo" in base.columns and "prev_hospit_30d" not in base.columns:
         base["prev_hospit_30d"] = pd.to_numeric(base["hospit_mes_previo"], errors="coerce")
     if "carga_dispositivos" not in base.columns:
@@ -2011,8 +2580,10 @@ def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str]
         if column in base.columns:
             base[column] = base[column].fillna("[]")
 
-    columns_to_drop = config_drop_columns(config, base.columns.tolist())
-    base = base.drop(columns=[c for c in columns_to_drop if c in base.columns], errors="ignore")
+    # Keep the complete merged dataframe here.  Filtering is deliberately
+    # deferred to export_dataset_outputs so the unsuffixed CSV remains a full
+    # audit/research trace containing helper, source, recoded and derived fields.
+    filtered_columns = config_drop_columns(config, base.columns.tolist())
 
     duplicate_selected_admissions = duplicate_key_groups(base, BASE_ADMISSION_KEYS)
     if duplicate_selected_admissions:
@@ -2038,9 +2609,9 @@ def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str]
     add_change(
         log,
         "dropped_variables",
-        source=columns_to_drop,
+        source=filtered_columns,
         target=base.columns.tolist(),
-        how="drop leakage/non-modelling columns and non-informative text or aggregation artifacts",
+        how="columns scheduled for removal only from the _filtered modelling export; retained in the complete unsuffixed audit export",
     )
     add_change(
         log,
@@ -2060,6 +2631,8 @@ def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str]
 def export_dataset_outputs(
     df: pd.DataFrame, output_path: Path, config: dict[str, Any]
 ) -> tuple[pd.DataFrame, list[str], Path]:
+    # The unsuffixed CSV is the complete audit/research export. Filtering is
+    # applied only to the modelling copy ending in ``_filtered.csv``.
     serializable = df.copy()
     # Legacy elapsed-to-death fields are outcomes, never model predictors.
     obsolete = serializable.filter(regex=r"^mortalidad_(?:(?:14|30)_)?dias_desde_.+$").columns.tolist()
@@ -2067,7 +2640,6 @@ def export_dataset_outputs(
         config_drop_columns(config, serializable.columns.tolist())
         + obsolete
     )
-    serializable = serializable.drop(columns=[c for c in config_drops if c in serializable.columns], errors="ignore")
     append_target_validation_checks(
         TableLog(
             table_name="_export_validation",
@@ -2091,11 +2663,73 @@ def export_dataset_outputs(
         "microorganismo_combination_key",
         "microorganismo_group",
     ]
-    filtered = serializable.drop(columns=helper_columns, errors="ignore")
+    filtered = serializable.drop(columns=config_drops + helper_columns, errors="ignore")
     config_drops.extend(column for column in helper_columns if column in serializable.columns)
     filtered_path = output_path.with_name(f"{output_path.stem}_filtered.csv")
     filtered.to_csv(filtered_path, index=False)
+    export_admission_stratified_outputs(
+        serializable=serializable,
+        filtered=filtered,
+        output_path=output_path,
+        config=config,
+    )
     return filtered, sorted(set(config_drops)), filtered_path
+
+
+def export_admission_stratified_outputs(
+    *,
+    serializable: pd.DataFrame,
+    filtered: pd.DataFrame,
+    output_path: Path,
+    config: dict[str, Any],
+) -> dict[str, Path]:
+    """Export one filtered modelling CSV for each configured admission area.
+
+    The area is evaluated on the complete export because ``area_hosp`` is an
+    administrative field and is intentionally removed from the normal filtered
+    modelling table.  Empty strata are still written with the full filtered
+    header so downstream jobs have a stable file contract.
+    """
+    options = config.get("stratify_admission", {}) or {}
+    if not options.get("enabled", False):
+        return {}
+
+    area_column = str(options.get("column", "area_hosp"))
+    if area_column not in serializable.columns:
+        raise ValueError(
+            f"Admission stratification is enabled but source column is missing: {area_column}"
+        )
+
+    categories = options.get("categories", {}) or {}
+    if not isinstance(categories, dict) or not categories:
+        raise ValueError("stratify_admission.categories must be a non-empty mapping")
+
+    normalized_area = serializable[area_column].map(
+        lambda value: slug(value) if pd.notna(value) else ""
+    )
+    paths: dict[str, Path] = {}
+    for label, configured_values in categories.items():
+        output_label = slug(label)
+        if not output_label:
+            raise ValueError(f"Invalid admission-stratification label: {label!r}")
+        if isinstance(configured_values, str):
+            configured_values = [configured_values]
+        if not isinstance(configured_values, (list, tuple, set)) or not configured_values:
+            raise ValueError(
+                f"stratify_admission category {label!r} must contain one or more values"
+            )
+        accepted = {slug(value) for value in configured_values if slug(value)}
+        if not accepted:
+            raise ValueError(
+                f"stratify_admission category {label!r} has no usable values"
+            )
+        mask = normalized_area.isin(accepted)
+        stratified_path = output_path.with_name(
+            f"{output_path.stem}_{output_label}_filtered.csv"
+        )
+        filtered.loc[mask].to_csv(stratified_path, index=False)
+        paths[output_label] = stratified_path
+    return paths
 
 
 def build_run_log(
@@ -2243,11 +2877,18 @@ def run_pipeline(
     results["tto_antimicrobiano"] = preprocess_antibiotics(
         tables, results["episodio_infeccion"], metadata, config
     )
+    if use_empirical_treatment_features(config):
+        results["tto_antimicrobiano_empirico"] = preprocess_empirical_treatment(
+            tables, results["episodio_infeccion"], metadata, config
+        )
+    else:
+        metadata["tto_empirico"] = "disabled_by_config_use_tto_empirico_false"
     # Do not include antibiogram-derived features or cefalosporin-resistance targets
     # for this mortality model. They are post-culture microbiology outputs and can
     # introduce leakage or answer a different prediction task.
-    # Do not include antimicrobial treatment exposures: antibiotics given after the
-    # hemoculture are post-index information and can leak outcome/severity.
+    # Do not include antimicrobial treatment exposures outside the explicitly
+    # selected empirical t0-t+2 features: later antibiotics are post-index
+    # information and can leak outcome/severity.
     merged = merge_results(results, metadata, config)
 
     filtered_df, dropped_columns, filtered_path = export_dataset_outputs(

@@ -24,6 +24,7 @@ def save_preprocessing_audit(
     frames = {"fit_train": raw}
     frames.update({name: frame.loc[:, input_columns] for name, frame in (transform_frames or {}).items()})
     preprocessor = steps["preprocess"]
+    constant_filter = steps["constant_features"]
     correlation = steps["correlation_filter"]
 
     missing = raw.isna().sum()
@@ -56,6 +57,22 @@ def save_preprocessing_audit(
     pd.DataFrame(missingness_partitions).sort_values(
         ["partition", "missing_fraction", "feature"], ascending=[True, False, True]
     ).to_csv(output_dir / "missingness_by_partition.csv", index=False)
+
+    constant_features = list(getattr(constant_filter, "constant_features_", []))
+    constant_names = list(getattr(constant_filter, "feature_names_in_", []))
+    constant_unique = getattr(constant_filter, "n_unique_", pd.Series(dtype=float))
+    constant_values = getattr(constant_filter, "constant_values_", {})
+    constant_rows = pd.DataFrame({
+        "feature": constant_names,
+        "n_rows": int(getattr(constant_filter, "n_rows_in_", len(raw))),
+        "n_unique": [int(constant_unique.get(feature, np.nan)) for feature in constant_names],
+        "constant_value": [
+            constant_values.get(feature, np.nan) if feature in constant_features else np.nan
+            for feature in constant_names
+        ],
+        "status": ["dropped" if feature in constant_features else "kept" for feature in constant_names],
+    })
+    constant_rows.to_csv(output_dir / "constant_features.csv", index=False)
 
     corr = getattr(correlation, "correlation_matrix_", pd.DataFrame())
     corr.to_csv(output_dir / "correlation_matrix.csv")
@@ -114,7 +131,10 @@ def save_preprocessing_audit(
                 continue
             affected = numeric_input.loc[mask]
             expanded = numeric._append_qcut(numeric._apply_iqr(affected))
-            imputed = numeric.imputer_.transform(expanded)
+            if numeric.imputer_ is None:
+                imputed = expanded.to_numpy(dtype=float)
+            else:
+                imputed = numeric.imputer_.transform(expanded)
             model_values = numeric.scaler_.transform(imputed) if numeric.scaler_ is not None else imputed
             ids = identifiers if partition == "fit_train" else (transform_identifiers or {}).get(partition, frame)
             for position, row_index in enumerate(affected.index):
@@ -167,6 +187,7 @@ def save_preprocessing_audit(
         "input_features": int(len(input_columns)),
         "missingness_cutoff": threshold,
         "missingness_dropped_features": sorted(dropped_missing),
+        "constant_features": sorted(constant_features),
         "correlation": {
             "threshold": correlation.threshold, "mode": correlation.mode,
             "dropped_features": sorted(dropped_corr),
@@ -179,6 +200,7 @@ def save_preprocessing_audit(
         "files": [
             "missingness_by_feature.csv", "correlation_matrix.csv", "correlation_pairs.csv",
             "missingness_by_partition.csv",
+            "constant_features.csv",
             "correlated_features_dropped.csv", "iqr_outlier_summary.csv", "iqr_outlier_values.csv",
             "imputation_values.csv",
         ],

@@ -5,10 +5,10 @@ import numpy as np
 import pandas as pd
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import average_precision_score, mean_absolute_error
-from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold
 
 from .model_pipeline import build_pipeline, candidate_columns
-from .reporting import log_progress
+from .reporting import log_pipeline_trace, log_progress
 
 
 def _strata(y, cohorts=None, task_type="binary", max_bins=5):
@@ -35,7 +35,7 @@ def grouped_folds(X, y, groups, n_splits, seed, cohorts=None, task_type="binary"
     """Patient grouped folds balanced across target and hospital strata."""
     strata = _strata(y, cohorts, task_type)
     group_counts = pd.DataFrame({"group": pd.Series(groups).reset_index(drop=True),
-                                 "stratum": strata}).groupby("stratum")["group"].nunique()
+                                 "stratum": strata}).groupby("stratum", observed=False)["group"].nunique()
     max_folds = min(n_splits, int(group_counts.min()))
     for count in range(max_folds, 1, -1):
         folds = list(StratifiedGroupKFold(count, shuffle=True, random_state=seed).split(X, strata, groups))
@@ -44,6 +44,71 @@ def grouped_folds(X, y, groups, n_splits, seed, cohorts=None, task_type="binary"
         ):
             return folds
     raise ValueError("Insufficient independent patient groups in target/hospital strata for grouped CV")
+
+
+def grouped_train_test_split(X, y, groups, test_size, seed, cohorts=None, task_type="binary", attempts=256):
+    """Create a deterministic patient-disjoint holdout with joint stratification.
+
+    GroupShuffleSplit guarantees that patient groups never cross the boundary.
+    Among repeated valid candidates, choose the split closest to the requested
+    row fraction and target prevalence (and, when available, hospital mix).
+    The test set is therefore selected before RFECV, Optuna, thresholds, or
+    calibration and is never used by those procedures.
+    """
+    if not 0 < float(test_size) < 1:
+        raise ValueError("test_size must be between 0 and 1")
+    X = pd.DataFrame(X)
+    y = pd.Series(y).reset_index(drop=True)
+    groups = pd.Series(groups).reset_index(drop=True)
+    cohorts = (pd.Series("all", index=y.index) if cohorts is None else
+               pd.Series(cohorts).reset_index(drop=True).astype("string").fillna("<missing>"))
+    if len(X) != len(y) or len(y) != len(groups):
+        raise ValueError("X, y and groups must have the same number of rows")
+    splitter = GroupShuffleSplit(n_splits=max(1, int(attempts)), test_size=test_size, random_state=seed)
+    overall_prevalence = float(y.mean()) if task_type in {"binary", "conditional_binary"} else None
+    overall_hospitals = cohorts.value_counts(normalize=True)
+    overall_joint = pd.crosstab(cohorts, y, normalize=True)
+    best = None
+    for train_idx, test_idx in splitter.split(X, y, groups):
+        train_y, test_y = y.iloc[train_idx], y.iloc[test_idx]
+        if task_type in {"binary", "conditional_binary"}:
+            if train_y.nunique() < 2 or test_y.nunique() < 2:
+                continue
+            prevalence_error = abs(float(test_y.mean()) - overall_prevalence)
+        else:
+            prevalence_error = abs(float(test_y.mean()) - float(y.mean())) / max(float(y.std()), 1e-12)
+        row_error = abs(len(test_idx) / len(y) - float(test_size))
+        hospital_distribution = cohorts.iloc[test_idx].value_counts(normalize=True)
+        hospital_error = float(sum(
+            abs(float(hospital_distribution.get(hospital, 0.0)) - float(fraction))
+            for hospital, fraction in overall_hospitals.items()
+        ))
+        test_joint = pd.crosstab(cohorts.iloc[test_idx], y.iloc[test_idx], normalize=True)
+        test_joint = test_joint.reindex(index=overall_joint.index, columns=overall_joint.columns, fill_value=0.0)
+        joint_error = float((test_joint - overall_joint).abs().to_numpy().sum())
+        # Also compare the mortality rate within each hospital. Weighting by
+        # the hospital's overall size prevents tiny hospitals from dominating
+        # the split while still protecting minority hospital strata.
+        hospital_target_error = 0.0
+        for hospital, hospital_weight in overall_hospitals.items():
+            overall_hospital_y = y[cohorts == hospital]
+            test_hospital_y = y.iloc[test_idx][cohorts.iloc[test_idx].eq(hospital)]
+            if len(overall_hospital_y) and len(test_hospital_y):
+                hospital_target_error += float(hospital_weight) * abs(
+                    float(test_hospital_y.mean()) - float(overall_hospital_y.mean())
+                )
+        score = (
+            row_error
+            + prevalence_error * 25.0
+            + hospital_error * 5.0
+            + joint_error * 25.0
+            + hospital_target_error * 25.0
+        )
+        if best is None or score < best[0]:
+            best = (score, train_idx, test_idx)
+    if best is None:
+        raise ValueError("Unable to create a grouped holdout containing both target classes")
+    return best[1], best[2]
 
 
 def cross_validation_folds(X, y, groups, task_type, n_splits, seed, cohorts=None):
@@ -91,7 +156,16 @@ def select_features(X, y, groups, cfg, run, params, cohorts=None, *,
                 f"RFECV {run['name']} step {step + 1}: fold {fold_number}/{len(folds)} fitting"
             )
             pipeline = build_pipeline(X.iloc[train], run, cfg, columns, params, y.iloc[train])
+            log_progress(
+                f"RFECV {run['name']} step {step + 1}: model fit start "
+                f"fold={fold_number}/{len(folds)}, rows={len(train)}, features={len(columns)}"
+            )
             pipeline.fit(X.iloc[train], y.iloc[train])
+            log_pipeline_trace(
+                pipeline,
+                f"RFECV {run['name']} step {step + 1} fold={fold_number}/{len(folds)}",
+                rows=len(train),
+            )
             prediction = (pipeline.predict_proba(X.iloc[valid])[:, 1] if task_type == "binary"
                           else pipeline.predict(X.iloc[valid]))
             score = (average_precision_score(y.iloc[valid], prediction) if task_type == "binary"

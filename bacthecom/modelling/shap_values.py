@@ -1,4 +1,4 @@
-"""Compute and persist sampled SHAP values for a fitted training pipeline."""
+"""Compute SHAP values and persist feature-expression data for a fitted pipeline."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -24,6 +24,27 @@ def _unwrap_estimator(estimator):
     return getattr(estimator, "model_", estimator)
 
 
+def _make_explainer(estimator, background, shap):
+    """Build a SHAP explainer for the fitted estimator.
+
+    TreeExplainer can explain the uncalibrated tree estimator directly, but a
+    ``CalibratedClassifierCV`` is a meta-estimator whose output is produced by
+    the calibration layer.  Explaining only its underlying tree would not
+    explain the probabilities used by the trained pipeline.  Use SHAP's
+    callable path for calibrated classifiers so the explanation targets the
+    calibrated positive-class probability.
+    """
+    if estimator.__class__.__name__ == "CalibratedClassifierCV":
+        def predict_positive(data):
+            return estimator.predict_proba(data)[:, 1]
+
+        # Force the model-agnostic path.  Leaving algorithm selection to SHAP
+        # can choose an exact/partition explainer for a callable and make a
+        # 1000-row explanation unexpectedly exponential in feature count.
+        return shap.Explainer(predict_positive, background, algorithm="permutation")
+    return shap.Explainer(_unwrap_estimator(estimator), background)
+
+
 def _save_matrix(path, values_by_output, feature_names, row_index, target):
     """Save a human-readable SHAP matrix alongside the compressed arrays."""
     matrix = pd.DataFrame({"row_index": row_index, "target": target})
@@ -35,7 +56,15 @@ def _save_matrix(path, values_by_output, feature_names, row_index, target):
     matrix.to_csv(path, index=False)
 
 
-def save_shap_values(model, X, y, output_dir, run_name, seed):
+def _save_feature_expression(path, transformed, feature_names, row_index, target):
+    """Persist all transformed rows for category-level expression analyses."""
+    expression = pd.DataFrame(transformed, columns=feature_names, index=row_index)
+    expression.insert(0, "row_index", row_index)
+    expression.insert(1, "target", np.asarray(target))
+    expression.to_csv(path, index=False)
+
+
+def save_shap_values(model, X, y, output_dir, run_name, seed, split=None):
     """Save transformed features, row-level SHAP values and mean absolute importance."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -62,12 +91,25 @@ def save_shap_values(model, X, y, output_dir, run_name, seed):
         if not isinstance(X_background, pd.DataFrame):
             X_background = pd.DataFrame(X_background, columns=names, index=X_background_raw.index)
 
+        # SHAP remains sampled for computational cost, but feature-expression
+        # analyses need the complete population to reproduce confusion-matrix
+        # category counts. Persist the transformed rows without SHAP values.
+        X_expression = fitted_transform.transform(X)
+        if hasattr(X_expression, "toarray"):
+            X_expression = X_expression.toarray()
+        _save_feature_expression(
+            output_dir / "feature_expression.csv",
+            X_expression,
+            names,
+            X.index,
+            y.loc[X.index].to_numpy(),
+        )
+
         log_progress(f"SHAP {run_name}: explaining {X_explain.shape[1]} transformed features")
         import shap
 
         estimator = model.named_steps["model"]
-        shap_estimator = _unwrap_estimator(estimator)
-        explainer = shap.Explainer(shap_estimator, X_background)
+        explainer = _make_explainer(estimator, X_background, shap)
         explanation = explainer(X_explain)
         values = np.asarray(getattr(explanation, "values", explanation))
         if values.ndim == 2:
@@ -109,6 +151,7 @@ def save_shap_values(model, X, y, output_dir, run_name, seed):
         save_json(output_dir / "shap_metadata.json", {
             "status": "complete",
             "run": run_name,
+            "split": split,
             "explainer": type(explainer).__name__,
             "total_rows": int(len(X)),
             "explained_rows": int(len(X_explain)),
@@ -120,6 +163,7 @@ def save_shap_values(model, X, y, output_dir, run_name, seed):
                 "shap_features.csv",
                 "shap_matrix.csv",
                 "shap_importance.csv",
+                "feature_expression.csv",
             ],
         })
         log_progress(f"SHAP {run_name}: saved row-level values and feature importance")
@@ -127,6 +171,7 @@ def save_shap_values(model, X, y, output_dir, run_name, seed):
         save_json(output_dir / "shap_metadata.json", {
             "status": "failed",
             "run": run_name,
+            "split": split,
             "error": f"{type(exc).__name__}: {exc}",
             "total_rows": int(len(X)),
             "explained_rows": 0 if X_explain is None else int(len(X_explain)),

@@ -12,9 +12,10 @@ from sklearn.metrics import average_precision_score, mean_absolute_error
 
 from bacthecom.ml_benchmark.models import get_model_registry
 
-from .model_pipeline import build_pipeline
+from .model_pipeline import build_pipeline, candidate_columns
+from .data import hospital_column
 from .reporting import (
-    log_progress, save_fold_assignments, save_fold_balance, save_json,
+    log_pipeline_trace, log_progress, save_fold_assignments, save_fold_balance, save_json,
     save_threshold_variants,
 )
 from .preprocessing_audit import save_preprocessing_audit
@@ -45,28 +46,45 @@ def optimize(X, y, groups, cfg, run, output_dir):
     training = cfg["training"]
     baseline = run["benchmark"].get("model_parameter_overrides", {})
     task_type = run["benchmark"]["target"]["task_type"]
-    hospital_column = run["benchmark"]["data"].get("hospital_column", "hospital")
-    cohorts = X[hospital_column] if hospital_column in X.columns else None
+    hospital_col = hospital_column(run["benchmark"])
+    cohorts = X[hospital_col] if hospital_col in X.columns else None
     folds = cross_validation_folds(
         X, y, groups, task_type, training["cv_splits"], run["seed"], cohorts
     )
 
+    mode = cfg.get("perform_rfecv", "nested")
+    if mode is True:
+        mode = "nested"
+    perform_rfecv = mode != False
+    run_full_rfecv = mode == "nested"
+    candidate_features = None
+    if not perform_rfecv or mode == "grouped":
+        candidate_features = candidate_columns(
+            X, run["benchmark"], cfg["group_columns"], cfg.get("feature_exclusion_patterns", [])
+        )
+
     progress_path = output_dir / "rfecv_history.json"
     fingerprint = _fingerprint(X, y, groups, cohorts, cfg, run, baseline)
-    if progress_path.exists():
+    if perform_rfecv and progress_path.exists():
         progress = json.loads(progress_path.read_text(encoding="utf-8"))
         if progress.get("fingerprint") != fingerprint:
             raise ValueError(
                 f"RFECV checkpoint does not match current data/config for {run['name']}; "
                 "move the old output directory before retrying"
             )
-    else:
+    elif perform_rfecv:
         progress = {"schema_version": 1, "fingerprint": fingerprint, "outer_folds": {}}
+    else:
+        progress = {}
 
     # Feature selection stays inside each outer validation fold.
     fold_selections, fold_histories = [], {}
     for fold_index, (train, _) in enumerate(folds):
         key = f"fold_{fold_index}"
+        if not perform_rfecv:
+            fold_selections.append(candidate_features[:])
+            fold_histories[key] = {"enabled": False, "selected_features": candidate_features[:]}
+            continue
         saved_fold = progress["outer_folds"].get(key, {})
         if "selected_features" in saved_fold and "history" in saved_fold:
             columns, history = saved_fold["selected_features"], saved_fold["history"]
@@ -109,6 +127,32 @@ def optimize(X, y, groups, cfg, run, output_dir):
             "description": "Feature selection fitted inside each outer training fold",
             "folds": fold_histories,
         })
+    if not perform_rfecv:
+        save_json(progress_path, {
+            "schema_version": 3,
+            "rfecv_enabled": False,
+            "selected_features": candidate_features,
+            "description": "RFECV disabled; all candidate features were used",
+        })
+    elif mode == "grouped":
+        counts = pd.Series(0, index=candidate_features, dtype=int)
+        for selected in fold_selections:
+            counts.loc[selected] += 1
+        minimum_votes = (len(fold_selections) + 1) // 2
+        grouped_features = [
+            column for column in candidate_features if counts[column] >= minimum_votes
+        ]
+        if not grouped_features:
+            grouped_features = fold_selections[0][:]
+        candidate_features = grouped_features
+        save_json(progress_path, {
+            "schema_version": 3,
+            "rfecv_enabled": True,
+            "rfecv_mode": "grouped",
+            "selected_features": grouped_features,
+            "feature_votes": counts.to_dict(),
+            "description": "RFECV fitted in grouped CV folds; final features use majority vote",
+        })
     save_fold_assignments(output_dir / "cv_folds.csv", folds, X)
     save_fold_balance(output_dir / "fold_balance.csv", folds, X, y, groups, cohorts)
 
@@ -123,7 +167,13 @@ def optimize(X, y, groups, cfg, run, output_dir):
         scores = []
         for fold_index, (train, valid) in enumerate(folds):
             pipeline = build_pipeline(X.iloc[train], run, cfg, fold_selections[fold_index], params, y.iloc[train])
+            fit_context = (
+                f"Optuna {run['name']} trial={trial.number + 1} "
+                f"fold={fold_index + 1}/{len(folds)}"
+            )
+            log_progress(f"{fit_context} MODEL fit start: rows={len(train)}, features={len(fold_selections[fold_index])}")
             pipeline.fit(X.iloc[train], y.iloc[train])
+            log_pipeline_trace(pipeline, fit_context, rows=len(train))
             prediction = (pipeline.predict_proba(X.iloc[valid])[:, 1] if task_type == "binary"
                           else pipeline.predict(X.iloc[valid]))
             score = (average_precision_score(y.iloc[valid], prediction) if task_type == "binary"
@@ -187,7 +237,10 @@ def optimize(X, y, groups, cfg, run, output_dir):
     oof_fold = np.full(len(X), -1, dtype=int)
     for fold_index, (train, valid) in enumerate(folds):
         pipeline = build_pipeline(X.iloc[train], run, cfg, fold_selections[fold_index], params, y.iloc[train])
+        fit_context = f"OOF refit {run['name']} fold={fold_index + 1}/{len(folds)}"
+        log_progress(f"{fit_context} MODEL fit start: rows={len(train)}, features={len(fold_selections[fold_index])}")
         pipeline.fit(X.iloc[train], y.iloc[train])
+        log_pipeline_trace(pipeline, fit_context, rows=len(train))
         save_preprocessing_audit(
             pipeline, X.iloc[train],
             output_dir / "preprocessing_audit" / f"oof_fold_{fold_index}",
@@ -252,10 +305,15 @@ def optimize(X, y, groups, cfg, run, output_dir):
         save_threshold_variants(output_dir / "oof_predictions.csv", oof_frame,
                                 json.loads((output_dir / "thresholds.json").read_text()))
 
-    full_fingerprint = _fingerprint(X, y, groups, cohorts, cfg, run, params)
-    saved_full = progress.get("full_rfecv", {})
-    if saved_full and saved_full.get("fingerprint") != full_fingerprint:
+    if not run_full_rfecv:
+        columns = candidate_features[:]
+        history = []
         saved_full = {}
+    else:
+        full_fingerprint = _fingerprint(X, y, groups, cohorts, cfg, run, params)
+        saved_full = progress.get("full_rfecv", {})
+        if saved_full and saved_full.get("fingerprint") != full_fingerprint:
+            saved_full = {}
 
     def save_full_state(state):
         if state.get("phase") == "start":
@@ -276,19 +334,28 @@ def optimize(X, y, groups, cfg, run, output_dir):
             f"score={record['mean_score']:.6f}"
         )
 
-    columns, history = select_features(
-        X, y, groups, cfg, run, params, cohorts,
-        initial_state=saved_full.get("state"), progress_callback=save_full_state,
-    )
+    if run_full_rfecv:
+        columns, history = select_features(
+            X, y, groups, cfg, run, params, cohorts,
+            initial_state=saved_full.get("state"), progress_callback=save_full_state,
+        )
     metric = "average_precision" if task_type == "binary" else "neg_mean_absolute_error"
     rfecv_report = {
         "schema_version": 2, "metric": metric, "selected_features": columns,
-        "best_score": float(max(item["mean_score"] for item in history)), "history": history,
+        "best_score": (float(max(item["mean_score"] for item in history)) if history else None),
+        "history": history,
     }
     save_json(progress_path, {
         **progress, "schema_version": 2, "metric": metric,
+        "rfecv_enabled": perform_rfecv,
+        "rfecv_mode": mode,
         "full_data": rfecv_report,
-        "description": "Grouped RFECV histories for outer folds and final full-data selection",
+        "description": (
+            "Grouped RFECV histories for outer folds and final full-data selection"
+            if run_full_rfecv else
+            "RFECV fitted in grouped CV folds; final features use majority vote"
+            if mode == "grouped" else "RFECV disabled; all candidate features were used"
+        ),
     })
     save_json(output_dir / "optimization_summary.json", {
         "objective": metric, "best_cv_score": study.best_value, "best_params": params,
@@ -307,11 +374,18 @@ def optimize(X, y, groups, cfg, run, output_dir):
             if training.get("timeout_seconds") is not None
             else "study_stopped_before_trial_limit"
         ),
-        "feature_selection": "Grouped RFECV in outer folds; final RFECV uses tuned parameters",
+        "feature_selection": (
+            "Grouped RFECV in outer folds; final RFECV uses tuned parameters"
+            if mode == "nested" else
+            "Grouped CV RFECV with majority-vote final features"
+            if mode == "grouped" else "Disabled; all candidate features used"
+        ),
         "benchmark_parameter_overrides": baseline,
     })
     study.trials_dataframe().to_csv(output_dir / "trials.csv", index=False)
+    log_progress(f"Final fit {run['name']} MODEL fit start: rows={len(X)}, features={len(columns)}")
     final_pipeline = build_pipeline(X, run, cfg, columns, params, y).fit(X, y)
+    log_pipeline_trace(final_pipeline, f"Final fit {run['name']}", rows=len(X))
     save_preprocessing_audit(
         final_pipeline, X, output_dir / "preprocessing_audit" / "final_full_fit",
         groups=groups,

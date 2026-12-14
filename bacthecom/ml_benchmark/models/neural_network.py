@@ -21,10 +21,15 @@ def build_neural_network(task_type: str, random_state: int = 42, **kwargs):
 
 
 def suggest_neural_network_params(trial, task_type: str):
+    # Use a stable scalar token for Optuna. Older studies stored this
+    # parameter as lists, while the current search space uses tuples; Optuna
+    # treats those representations as different categorical choices.
+    hidden_layer_token = trial.suggest_categorical(
+        "hidden_layer_sizes_token", ["64", "100x50", "128x64"]
+    )
+    hidden_layer_sizes = tuple(int(value) for value in hidden_layer_token.split("x"))
     return {
-        "hidden_layer_sizes": trial.suggest_categorical(
-            "hidden_layer_sizes", [(64,), (100, 50), (128, 64)]
-        ),
+        "hidden_layer_sizes": hidden_layer_sizes,
         "alpha": trial.suggest_float("alpha", 1e-5, 1.0, log=True),
         "learning_rate_init": trial.suggest_float(
             "learning_rate_init", 1e-4, 1e-2, log=True

@@ -17,6 +17,63 @@ def log_progress(message):
     print(f"[{timestamp}] {message}", flush=True)
 
 
+def log_pipeline_trace(pipeline, context, *, rows=None):
+    """Log the fitted preprocessing decisions in a compact, reproducible form."""
+    steps = getattr(pipeline, "named_steps", {})
+    columns_step = steps.get("columns")
+    input_features = list(getattr(columns_step, "columns", []))
+    preprocessor = steps.get("preprocess")
+    correlation = steps.get("correlation_filter")
+    model = steps.get("model")
+    if preprocessor is None:
+        log_progress(f"{context} PREPROCESS unavailable; fitted steps={list(steps)}")
+        return
+
+    dropped_missing = list(dict.fromkeys(getattr(preprocessor, "dropped_missing_features_", [])))
+    numeric = getattr(preprocessor, "numeric_pipeline_", None)
+    numeric_method = getattr(numeric, "impute_numeric", "none")
+    categorical_method = getattr(preprocessor, "impute_categorical", "none")
+    numeric_missing = int(getattr(preprocessor, "numeric_missing_count_", 0))
+    categorical_missing = int(getattr(preprocessor, "categorical_missing_count_", 0))
+    transformed_features = list(getattr(preprocessor, "feature_names_out_", []))
+    dropped_corr = list(dict.fromkeys(getattr(correlation, "dropped_features_", []))) if correlation else []
+    iqr_counts = getattr(numeric, "iqr_replaced_counts_", {}) if numeric else {}
+    iqr_rows = int(sum(iqr_counts.values()))
+
+    log_progress(
+        f"{context} PREPROCESS complete: input_features={len(input_features)}, "
+        f"numeric={len(getattr(preprocessor, 'numeric_columns_', []))}, "
+        f"categorical={len(getattr(preprocessor, 'categorical_columns_', []))}, "
+        f"output_features={len(transformed_features)}"
+        + (f", rows={rows}" if rows is not None else "")
+    )
+    log_progress(
+        f"{context} FEATURE_DROP missingness: threshold="
+        f"{getattr(preprocessor, 'max_feature_missing_fraction', None)}, "
+        f"count={len(dropped_missing)}, features={dropped_missing or 'none'}"
+    )
+    log_progress(
+        f"{context} FEATURE_DROP correlation: enabled="
+        f"{getattr(correlation, 'enabled', False) if correlation else False}, "
+        f"threshold={getattr(correlation, 'threshold', None) if correlation else None}, "
+        f"mode={getattr(correlation, 'mode', None) if correlation else None}, "
+        f"count={len(dropped_corr)}, features={dropped_corr or 'none'}"
+    )
+    log_progress(
+        f"{context} OUTLIER handling: method={getattr(numeric, 'iqr_outlier_handling', 'none') if numeric else 'none'}, "
+        f"replaced_values={iqr_rows}, features="
+        f"{[feature for feature, count in iqr_counts.items() if count] or 'none'}"
+    )
+    log_progress(
+        f"{context} IMPUTATION complete: numeric_method={numeric_method}, "
+        f"numeric_missing_values={numeric_missing}, categorical_method={categorical_method}, "
+        f"categorical_missing_values={categorical_missing}"
+    )
+    log_progress(
+        f"{context} MODEL fit complete: estimator={model.__class__.__name__ if model is not None else 'unknown'}"
+    )
+
+
 def save_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,6 +103,25 @@ def save_fold_assignments(path, folds, X):
         for fold, (_, validation) in enumerate(folds)
         for index in validation
     ])
+    attach_episode_ids(frame, X).to_csv(path, index=False)
+
+
+def save_train_test_assignments(path, X, y, groups, train_indices, test_indices, cohorts=None):
+    """Persist the immutable development/test partition and its balance."""
+    from bacthecom.episode_identity import attach_episode_ids
+
+    cohorts = (pd.Series("all", index=X.index) if cohorts is None else pd.Series(cohorts, index=X.index))
+    rows = []
+    for partition, indices in (("development", train_indices), ("test", test_indices)):
+        for index in np.asarray(indices, dtype=int):
+            rows.append({
+                "row_index": int(X.index[index]),
+                "partition": partition,
+                "group": str(pd.Series(groups).iloc[index]),
+                "hospital": str(cohorts.iloc[index]),
+                "target": y.iloc[index],
+            })
+    frame = pd.DataFrame(rows)
     attach_episode_ids(frame, X).to_csv(path, index=False)
 
 
@@ -112,7 +188,11 @@ def save_threshold_variants(prediction_path, frame, threshold_doc):
     from pathlib import Path
 
     prediction_path = Path(prediction_path)
-    source = "oof" if prediction_path.stem == "oof_predictions" else "training"
+    source = (
+        "oof" if prediction_path.stem == "oof_predictions"
+        else "test" if prediction_path.stem == "test_predictions"
+        else "training"
+    )
     output_dir = prediction_path.parent / "threshold_variants" / source
     output_dir.mkdir(parents=True, exist_ok=True)
     definitions = (
@@ -144,46 +224,44 @@ def save_threshold_variants(prediction_path, frame, threshold_doc):
             "selection": threshold_key,
             "requested_recall": threshold_doc.get("target_recall", {}).get("requested_recall")
                 if threshold_key == "target_recall" else None,
-            "model_artifact": "../../../full_model.joblib" if source == "training" else None,
+            "model_artifact": "../../../full_model.joblib" if source in {"training", "test"} else None,
             "parameters_shared_with_other_threshold_variant": True,
         })
 
 
-def save_run_summary(out, cfg, run, rows, groups, params, dropped_missing_target_rows=0, optimization=None):
+def save_run_summary(out, cfg, run, rows, groups, params, dropped_missing_target_rows=0, optimization=None, holdout=None):
     binary = run["benchmark"]["target"]["task_type"] == "binary"
-    nested_enabled = cfg.get("evaluation", {}).get("nested_cv", {}).get("enabled", False)
     artifacts = {
+        "metrics": "metrics.json",
         "full_model": "full_model.joblib",
         "class_balance": "class_balance.json",
-        "predictions": "predictions/training_predictions.csv",
+        "insample_predictions": "predictions/insample_predictions.csv",
         "oof_predictions": "predictions/oof_predictions.csv",
+        "test_predictions": "predictions/test_predictions.csv",
+        "development_test_split": "predictions/development_test_split.csv",
+        "holdout_balance": "predictions/holdout_balance.json",
         "optuna": "predictions/optuna.db",
         "rfecv_history": "predictions/rfecv_history.json",
         "optimization_summary": "predictions/optimization_summary.json",
         "optuna_trials": "predictions/trials.csv",
         "fold_balance": "predictions/fold_balance.csv",
         "preprocessing_audit": "predictions/preprocessing_audit/",
-        "shap_metadata": "predictions/shap_metadata.json",
-        "shap_values": "predictions/shap_values.npz",
-        "shap_features": "predictions/shap_features.csv",
-        "shap_matrix": "predictions/shap_matrix.csv",
-        "shap_importance": "predictions/shap_importance.csv",
+        "shap": "predictions/shap/",
+        "shap_development": "predictions/shap/shap_development/",
+        "shap_validation": "predictions/shap/shap_validation/",
+        "shap_test": "predictions/shap/shap_test/",
     }
     if binary:
         artifacts["thresholds"] = "predictions/thresholds.json"
-    if nested_enabled:
-        artifacts["nested_oof_predictions"] = "predictions/nested_oof_predictions.csv"
-        artifacts["nested_evaluation"] = "predictions/nested_evaluation.json"
-        artifacts["nested_outer_fold_balance"] = "predictions/nested_cv/outer_fold_balance.csv"
-        artifacts["nested_preprocessing_audits"] = "predictions/nested_cv/"
     save_json(out / "run_config.json", {
         "configuration": cfg,
         "run": run,
         "rows_used": int(rows),
         "groups_used": int(groups),
         "dropped_missing_target_rows": int(dropped_missing_target_rows),
-        "training_mode": "full_data_grouped_cv",
-        "final_model_fit_on": "all eligible rows",
+        "training_mode": "development_grouped_cv_test_holdout",
+        "final_model_fit_on": "all development rows only",
+        "holdout": holdout or {},
         "preprocessing": run["benchmark"]["feature_policy"],
         "best_params": params,
     })
@@ -191,12 +269,10 @@ def save_run_summary(out, cfg, run, rows, groups, params, dropped_missing_target
         "schema_version": 1, "status": "complete", "run": run["name"], "mode": "FULL",
         "target": run["target"], "target_type": run["benchmark"]["target"]["task_type"],
         "algorithm": run["algorithm"], "rows_used": int(rows), "groups_used": int(groups),
+        "holdout": holdout or {},
         "best_params": params,
         "hospital": run["benchmark"].get("hospital", "all"),
-        "evaluation_scope": (
-            "nested_grouped_oof_with_inner_tuning_and_threshold_selection"
-            if nested_enabled else "grouped_oof_after_optuna_selection; not an unbiased final estimate"
-        ),
+        "evaluation_scope": "grouped_cv_for_model_selection_plus_one_untouched_test_holdout",
         "optimization": optimization or {},
         "artifacts": artifacts,
     })

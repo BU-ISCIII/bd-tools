@@ -270,6 +270,144 @@ def retained_variable_description(stage_name: str | None) -> str:
     return "Variable present in the full preprocessed dataset; no variable-level transformation was recorded in the preprocessing log."
 
 
+NOTE_REPLACEMENTS = {
+    "mortalidad": "Binary indicator of mortality.",
+    "mortalidad_any": "Binary indicator of mortality at any recorded follow-up.",
+    "mortalidad_7_dias": "Binary indicator of mortality within 7 days of admission.",
+    "mortalidad_14_dias": "Binary indicator of mortality within 14 days of admission.",
+    "mortalidad_30_dias": "Binary indicator of mortality within 30 days of admission.",
+    "duracion_hospitalizacion": "Total hospital stay duration, in days.",
+    "duracion_UCI": "ICU stay duration, in days.",
+    "sexo": "Recorded sex of the patient.",
+    "centro": "Hospital centre where the episode was recorded.",
+    "edad": "Patient age at admission, in years.",
+    "age": "Patient age at admission, in years.",
+    "qsofa": "qSOFA severity score.",
+    "indice_de_charlson": "Charlson comorbidity index.",
+    "escala_karnofsky": "Karnofsky functional-status score.",
+    "barthel_inf_90": "Indicator of a Barthel functional-status score below 90.",
+    "frec_cardiaca": "Heart rate.",
+    "frecuencia_respiratoria": "Respiratory rate.",
+    "tension_arterial_sist": "Systolic blood pressure.",
+    "tension_arterial_diast": "Diastolic blood pressure.",
+    "saturacion_po2": "Oxygen saturation measurement.",
+    "temperatura": "Body temperature.",
+    "num_comorbilidades": "Number of comorbidities.",
+    "organism_count": "Number of organisms identified.",
+    "prev_episode_count": "Number of previous infection episodes.",
+    "prev_infec_positive_slots": "Number of positive previous-infection time windows.",
+    "prev_antib_num_exposiciones": "Number of previous antibiotic exposures.",
+    "prev_antib_num_familias": "Number of previous antibiotic families.",
+    "carga_dispositivos": "Number of devices present.",
+    "has_uci_record": "Indicator that an ICU record exists.",
+    "uci_admission": "Indicator of ICU admission.",
+    "general_admission": "Indicator of general-ward admission.",
+    "urgencias_admission": "Indicator of emergency admission.",
+}
+
+
+def note_label(feature: str) -> str:
+    """Convert a pipeline feature name into a concise readable label."""
+    if feature in NOTE_REPLACEMENTS:
+        return NOTE_REPLACEMENTS[feature]
+    label = feature.replace("__", " ").replace("_", " ").strip()
+    label = re.sub(r"\b yes no\b", " yes/no", label, flags=re.IGNORECASE)
+    return label
+
+
+def feature_note(feature: str, variable_type: str, data_type: str, domain: str) -> str:
+    """Create a short meaning statement for the report's notes column."""
+    if feature in NOTE_REPLACEMENTS:
+        return NOTE_REPLACEMENTS[feature]
+    label = note_label(feature)
+    lowered = feature.lower()
+    variable_type = str(variable_type or "feature").lower()
+    data_type = str(data_type or "").lower()
+
+    if feature == "record_id":
+        return "Unique identifier for the admission record; not a clinical measurement."
+    if feature in {"episode_id", "id_cultivo"} or lowered.startswith("id_"):
+        return f"Identifier for the {label.replace('id ', '').strip()}; not a clinical measurement."
+    if lowered.startswith("fecha_") or data_type in {"date", "datetime"}:
+        return f"Date/time of {label.removeprefix('fecha ').strip()}."
+    if lowered.startswith("dias_") or lowered.endswith("_dias") or "_dias_" in lowered:
+        return f"Number of days for {label.removeprefix('dias ').strip()}."
+    if lowered.endswith("_counts") or lowered.endswith("_count") or lowered.startswith("num_"):
+        return f"Count of {label.removesuffix(' counts').removesuffix(' count').removeprefix('num ').strip()}."
+    if lowered.startswith("prev_"):
+        return f"Indicator or measure of previous {label.removeprefix('prev ').strip()}."
+    if lowered.startswith("tto_empirico_"):
+        return f"Indicator or measure of empirical antimicrobial treatment: {label.removeprefix('tto empirico ').strip()}."
+    if lowered.startswith("infec_") or lowered.startswith("microorganismo_"):
+        return f"Indicator for the identified current infection organism or pattern: {label.split(' ', 1)[-1]}."
+    if lowered.startswith("resistant_") or lowered.startswith("prev_resist_"):
+        return f"Indicator of antimicrobial resistance phenotype: {label.split(' ', 1)[-1]}."
+    if lowered.startswith("foco_"):
+        return f"Indicator for infection focus: {label.removeprefix('foco ').strip()}."
+    if lowered.startswith("estancia_prolongada_"):
+        return f"Indicator of hospital stay lasting at least {lowered.rsplit('_', 1)[-1].replace('d', ' days')}."
+    if variable_type == "target":
+        return f"Predictive target representing {label}."
+    if variable_type == "binary" or data_type == "bool":
+        return f"Binary indicator of {label}."
+    if variable_type in {"continuous", "discrete"} or data_type in {"int", "float", "mixed"}:
+        return f"Numeric measure of {label}."
+    if variable_type == "categorical" or data_type in {"string", "tuple"}:
+        return f"Categorical value for {label}."
+    return f"Feature representing {label} in the {domain} domain."
+
+
+def complete_feature_note(
+    feature: str,
+    variable_type: str,
+    data_type: str,
+    domain: str,
+    creation_description: str,
+) -> str:
+    """Create a short human-readable meaning and derivation note."""
+    meaning = feature_note(feature, variable_type, data_type, domain).rstrip(".")
+    creation = clean_text(creation_description)
+    if not creation:
+        return f"{meaning}."
+
+    # Laboratory flag metadata is logged as a dictionary-like string. Convert
+    # it into one short sentence while keeping the thresholds explicit.
+    if creation.startswith("{") and "}" in creation:
+        end = creation.find("}") + 1
+        try:
+            details = ast.literal_eval(creation[:end])
+        except (SyntaxError, ValueError):
+            details = None
+        if isinstance(details, dict):
+            condition_labels = {
+                "lt": "<",
+                "le": "≤",
+                "gt": ">",
+                "ge": "≥",
+                "eq": "=",
+                "ne": "≠",
+                "sex_lt": "sex-specific threshold <",
+                "sex_le": "sex-specific threshold ≤",
+                "sex_gt": "sex-specific threshold >",
+                "sex_ge": "sex-specific threshold ≥",
+            }
+            source = note_label(str(details.get("original", "the source value")))
+            condition = str(details.get("condition", ""))
+            operator = condition_labels.get(condition, condition)
+            male = details.get("male_threshold")
+            female = details.get("female_threshold")
+            threshold = details.get("threshold")
+            if condition.startswith("sex_") and male is not None and female is not None:
+                rule = f"when {source} is <{male} for males or <{female} for females"
+            elif threshold is not None:
+                rule = f"when {source} is {operator}{threshold}"
+            else:
+                rule = f"using {source} with a {operator} rule"
+            return f"{meaning}; defined {rule}."
+
+    return f"{meaning}."
+
+
 def infer_source_domain(
     stage_name: str | None,
     domain_by_stage: dict[str, str] | None = None,
@@ -356,12 +494,13 @@ def build_rows(
             variable_type=variable_type,
             profile=profile,
         )
+        domain = (feature_domain_map or {}).get(column) or infer_source_domain(
+            first_stage_by_column.get(column),
+            domain_by_stage=domain_by_stage,
+        )
         rows.append([
             column,
-            (feature_domain_map or {}).get(column) or infer_source_domain(
-                first_stage_by_column.get(column),
-                domain_by_stage=domain_by_stage,
-            ),
+            domain,
             first_stage_by_column.get(column, ""),
             variable_type,
             class_count,
@@ -376,7 +515,13 @@ def build_rows(
             profile["top_3_options"],
             description,
             dropped,
-            "",
+            complete_feature_note(
+                column,
+                variable_type,
+                profile["data_type"],
+                domain,
+                description,
+            ),
         ])
     return rows
 

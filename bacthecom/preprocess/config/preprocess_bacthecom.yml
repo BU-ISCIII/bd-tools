@@ -2,14 +2,33 @@
 #
 metadata:
   config_name: bacthecom_mortality_episode_level
-  config_version: "0.13.0"
+  config_version: "0.14.0"
 input_path: /data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/RAW/20261127_db_bacthecom_v4.db
+
+# Empirical treatment is derived from tto_antimicrobiano rows with
+# tipo_tratamiento=empirico. Keep disabled unless treatment exposure is an
+# explicitly permitted predictor for the modelling task.
+use_tto_empirico: true
 
 # Hospital-level cohort restriction, applied before preprocessing and merging.
 # The SQLite database uses centro=HUSC; merged CSVs commonly use hospital=sc.
 hospital_filter:
   enabled: true
   exclude: [HUSC, sc]
+
+# When enabled, each hospital/cohort run also writes:
+#   <run>_uci_filtered.csv
+#   <run>_urgencias_filtered.csv
+#   <run>_general_filtered.csv
+# Values are normalized (case/accents/punctuation), and urgencias accepts
+# both the source labels "Urgencias".
+stratify_admission:
+  enabled: true
+  column: area_hosp
+  categories:
+    uci: [uci]
+    urgencias: [urgencias]
+    general: [general]
 episode_definition:
   base_admission_keys:
     - record_id
@@ -68,6 +87,49 @@ features:
       # - ph
       # - lactato
     negative_values_to_nan: true
+    reference_intervals_path: RAW/rangos_bioquímicos/biochemical_reference_intervals.yml
+    use_reference_intervals: true
+    # Derived before any configured log1p transformation; missing source
+    # values remain missing. Priorities are retained in the run metadata.
+    # The compact interval table is the sole source of thresholds for these
+    # binary laboratory flags. Missing source intervals remain missing.
+    reference_interval_scales:
+      # Reference YAML values remain in source units. These factors convert
+      # only the selected threshold to the current laboratory frame scale.
+      default:
+        leucocitos: 1000
+        neutrofilos: 1000
+        linfocitos: 1000
+        plaquetas: 1000
+      hospitals:
+        HUVH:
+          proteina_c_reactiva: 10
+    binary_features:
+      - {original: leucocitos, new_feature: leucopenia, condition: lt, priority: high}
+      - {original: leucocitos, new_feature: leucocitosis, condition: gt, priority: high}
+      - {original: neutrofilos, new_feature: neutropenia, condition: lt, priority: high}
+      - {original: neutrofilos, new_feature: neutrofilia, condition: gt, priority: high}
+      - {original: linfocitos, new_feature: linfopenia, condition: lt, priority: high}
+      - {original: linfocitos, new_feature: linfocitosis, condition: gt, priority: low}
+      - {original: hemoglobina, new_feature: anemia, condition: sex_lt, priority: medium}
+      - {original: plaquetas, new_feature: trombocitopenia, condition: lt, priority: high}
+      - {original: plaquetas, new_feature: trombocitosis, condition: gt, priority: low}
+      - {original: fosfatasa_alcalina, new_feature: fosfatasa_alcalina_elevada, condition: sex_gt}
+      - {original: bilirrubina_total, new_feature: hiperbilirrubinemia, condition: ge}
+      - {original: bilirrubina_directa, new_feature: bilirrubina_directa_elevada, condition: gt}
+      - {original: creatinina, new_feature: creatinina_elevada, condition: ge}
+      - {original: proteina_c_reactiva, new_feature: pcr_elevada, condition: ge}
+
+  # Configurable research indicators; continuous originals remain in X.
+  clinical_features:
+    cancer_columns: [neoplasia, neoplasia_tratamiento_activo, neoplasia_solida_metastasica, neoplasia_solida_no_metastasica]
+    device_columns: [cateter_venoso, sonda_urinaria, sonda_nasogastrica, derivacion_ventriculoper, valvula_prot_cardiaca, portador_otros_disposit]
+    binary_rules:
+      taquicardia: {column: frec_cardiaca, gt: 100}
+      taquipnea: {column: frecuencia_respiratoria, ge: 22}
+      hipotension: {column: tension_arterial_sist, le: 100}
+      hipoxemia: {column: saturacion_po2, lt: 90}
+      hipotermia_hipertermia: {column: temperatura, lt: 36, gt: 38}
 
   vital_signs:
     # auto detects whether saturation is coded as 0.90 or 90.
@@ -96,6 +158,7 @@ filtering:
     - fecha_nacimiento
     - age_at_admission
     - age_at_hemoculture
+    - tto_empirico_antimicrobiano
 
     # HUSC exports these as narrative fields. They are post-episode text and
     # are not predictors.
@@ -153,6 +216,7 @@ filtering:
     - causa_inmunosupresion
     - clasificacion_quemadura
     - duracion_sintoma
+    - prolonged_symptoms
 
     # Microbiology/resistance text fields not suitable as direct mortality predictors.
     - episode_id
@@ -293,6 +357,33 @@ merged_csv:
   # Other-culture results remain audit-only.
   microbiology:
     include_current_results: true
+    # Current hemoculture organisms used for the Gram-class infection flags.
+    # Matching is accent/case/punctuation-insensitive and uses substring
+    # matching so species and resistance annotations are covered.
+    gram_negative_microorganisms:
+      - Acinetobacter
+      - Citrobacter
+      - Enterobacter
+      - Escherichia coli
+      - Klebsiella
+      - Morganella
+      - Pantoea
+      - Proteus
+      - Providencia
+      - Pseudomonas
+      - Raoultella
+      - Salmonella
+      - Serratia
+      - Shigella
+      - Stenotrophomonas
+      - Yersinia
+    non_gnb_microorganisms:
+      - Staphylococcus
+      - Streptococcus
+      - Enterococcus
+      - Corynebacterium
+      - Listeria
+      - Bacillus
     # Valid microorganism vocabulary transcribed from RAW/listado_bacterias.xlsx
     # (column: Bacterias). Matching is accent/case/punctuation-insensitive and
     # resistance annotation suffixes are ignored for validation.
@@ -547,17 +638,6 @@ merged_csv:
   # Previous infection focus is intentionally not derived: the input XLSX files
   # do not contain a validated previous-focus variable. Do not infer it from specimen.
 
-  # Configurable research indicators; continuous originals remain in X.
-  clinical_features:
-    cancer_columns: [neoplasia, neoplasia_tratamiento_activo, neoplasia_solida_metastasica, neoplasia_solida_no_metastasica]
-    device_columns: [cateter_venoso, sonda_urinaria, sonda_nasogastrica, derivacion_ventriculoper, valvula_prot_cardiaca, portador_otros_disposit]
-    binary_rules:
-      taquicardia: {column: frec_cardiaca, gt: 100}
-      taquipnea: {column: frecuencia_respiratoria, ge: 22}
-      hipotension: {column: tension_arterial_sist, le: 100}
-      hipoxemia: {column: saturacion_po2, lt: 90}
-      hipotermia_hipertermia: {column: temperatura, lt: 36, gt: 38}
-
   # Project-level pooled groups, not a replacement for the detailed drug taxonomy.
   antibiotic_family_groups:
     Penicilinas: Penicilinas
@@ -573,9 +653,9 @@ merged_csv:
     Lincosamidas: Macrolidos_lincosamidas
     Tetraciclinas: Tetraciclinas
     Tigeciclina: Tetraciclinas
-    Azoles: Antifungicos
-    Equinocandinas: Antifungicos
-    Polienos: Antifungicos
+    # Azoles: Antifungicos
+    # Equinocandinas: Antifungicos
+    # Polienos: Antifungicos
     AntiTuberculoso: Antituberculosos
     Monobactamicos: Otros_antibacterianos
     Fosfomicina: Otros_antibacterianos
