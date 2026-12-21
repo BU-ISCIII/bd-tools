@@ -7,7 +7,6 @@ if sys.path and sys.path[0].endswith("ml_benchmark"):
     sys.path.insert(0, script_dir.rsplit("/", 1)[0] or ".")
 
 import argparse
-import html
 import json
 import re
 import shlex
@@ -48,8 +47,6 @@ PUBLICATION_RC = {
     "savefig.dpi": PLOT_DPI,
     "savefig.facecolor": "white",
     "figure.facecolor": "white",
-    "pdf.fonttype": 42,
-    "ps.fonttype": 42,
 }
 
 
@@ -107,6 +104,27 @@ export MKL_NUM_THREADS="$OMP_NUM_THREADS"
 
 def slug(value):
     return re.sub(r"[^a-zA-Z0-9_-]+", "_", str(value))
+
+
+def filename_token(value):
+    """Return a stable, readable uppercase token for aggregate filenames."""
+    return slug(value).strip("_").upper() or "UNKNOWN"
+
+
+def human_label(value):
+    """Make internal snake-case labels readable in plot text."""
+    text = str(value).replace("_", " ").replace("-", " ").strip()
+    return text.title() if text else "Unknown"
+
+
+def metric_label(value):
+    labels = {
+        "average_precision": "Average precision (AP)",
+        "roc_auc": "ROC-AUC",
+        "mae": "MAE",
+        "rmse": "RMSE",
+    }
+    return labels.get(str(value).casefold(), human_label(value))
 
 
 def canonical_hospital(value):
@@ -410,77 +428,46 @@ def write_job_plots(table):
     return generated
 
 
-def write_job_gallery(table, reports, max_jobs=250):
-    """Write a compact HTML index linking representative job diagnostics."""
-    output = reports / "plots"
-    cards = []
-    completed = table[table.status == "completed"].copy()
-    # A gallery containing thousands of cards becomes larger than the plots
-    # themselves and delays aggregate rendering. Individual job manifests and
-    # PNGs remain available under results/jobs; the HTML is an index, not the
-    # canonical store of diagnostics.
-    displayed = completed.head(max_jobs)
-    for _, row in displayed.iterrows():
-        job_dir = Path(row.summary_path).parent
-        manifest_path = job_dir / "plots" / "manifest.json"
-        if not manifest_path.is_file():
-            continue
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        links = []
-        for artifact in manifest.get("artifacts", []):
-            path = Path(artifact.get("path", artifact) if isinstance(artifact, dict) else artifact)
-            if path.suffix.lower() != ".png" or not path.is_file():
-                continue
-            relative = Path("../../jobs") / job_dir.name / "plots" / path.name
-            links.append('<a href="{}">{}</a>'.format(
-                html.escape(relative.as_posix()), html.escape(path.name)
-            ))
-        if links:
-            cards.append(
-                "<section><h2>{}</h2><p>{}</p><p>{}</p></section>".format(
-                    html.escape(job_dir.name),
-                    html.escape(" | ".join(str(value) for value in (row.target, row.model, row.feature_view))),
-                    " · ".join(links),
-                )
-            )
-    path = output / "job_plots.html"
-    path.write_text(
-        "<!doctype html><html><head><meta charset='utf-8'><title>Per-job plots</title>"
-        "<style>body{{font-family:system-ui;max-width:1400px;margin:32px auto;padding:0 24px;color:#17313d}}"
-        "section{{border-top:1px solid #ddd;margin-top:24px;padding-top:12px}}a{{margin-right:12px}}</style></head>"
-        "<body><h1>Per-job diagnostic plots</h1><p>Showing {} of {} completed jobs with generated PNG diagnostics. All job plots remain available under <code>results/jobs/&lt;job&gt;/plots</code>.</p>{}</body></html>\n".format(
-            len(cards), len(completed), "".join(cards)
-        ),
-        encoding="utf-8",
-    )
-    return path
+def _prepare_plot_output(output):
+    """Prepare the managed aggregate tree and remove legacy outputs."""
+    output.mkdir(parents=True, exist_ok=True)
+    # Only aggregate files in this directory are managed here. Per-job plots
+    # live under results/jobs and are intentionally left untouched.
+    for path in output.iterdir():
+        if path.is_file() and (path.suffix.lower() in {".png", ".pdf"} or path.name == "job_plots.html"):
+            path.unlink()
+    for name in ("heatmaps", "test_validation", "scatterplots"):
+        directory = output / name
+        directory.mkdir(exist_ok=True)
+        for path in directory.rglob("*"):
+            if path.is_file() and path.suffix.lower() in {".png", ".pdf"}:
+                path.unlink()
 
 
 def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
     output = reports / "plots"
-    output.mkdir(parents=True, exist_ok=True)
+    _prepare_plot_output(output)
     plt.rcParams.update(PUBLICATION_RC)
     files = []
 
     job_plot_files = write_job_plots(table) if render_jobs else []
-    job_gallery = write_job_gallery(table, reports)
 
-    def save(fig, name, caption):
+    def save(fig, name, caption, category="test_validation"):
         fig.tight_layout()
         legends = fig.findobj(match=Legend)
-        fig.savefig(output / (name + ".png"), dpi=PLOT_DPI, bbox_inches="tight", bbox_extra_artists=legends)
-        # Keep the web gallery lightweight while also providing vector files
-        # suitable for manuscripts, posters and slide decks.
-        fig.savefig(output / (name + ".pdf"), bbox_inches="tight", bbox_extra_artists=legends)
+        destination = output / category
+        destination.mkdir(parents=True, exist_ok=True)
+        path = destination / (name + ".png")
+        fig.savefig(path, dpi=PLOT_DPI, bbox_inches="tight", bbox_extra_artists=legends)
         plt.close(fig)
-        files.append((name, caption))
+        files.append((path.relative_to(output).as_posix(), caption))
 
     valid = table[(table.status == "completed") & table.validation_rank.notna()].copy()
     if "oversampling" not in valid.columns:
         valid["oversampling"] = "none"
     for keys, group in valid.groupby(GROUP, dropna=False):
         hospital, target, mode, metric = keys
-        title = "{} | {} ({})".format(hospital, target, mode)
+        title = "{} | {} ({})".format(human_label(hospital), human_label(target), human_label(mode))
         name = "__".join(map(slug, keys))
         # Select the best validation-ranked configuration for every model
         # family. A global top-N can otherwise hide weaker but important
@@ -500,15 +487,15 @@ def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
         y = np.arange(len(best))
         ax.scatter(best.validation_main_metric, y, label="Validation CV", color="#176b87", s=42)
         ax.scatter(best.test_main_metric, y, label="Held-out test", color="#d47732", marker="D", s=30)
-        ax.set(yticks=y, yticklabels=labels, xlabel=metric,
+        ax.set(yticks=y, yticklabels=labels, xlabel=metric_label(metric),
                title="Top validation-selected combinations\n" + title)
         ax.tick_params(axis="y", labelsize=7.5)
         ax.grid(axis="x", alpha=.22)
         ax.legend(loc="lower right", frameon=False)
-        if str(metric).casefold() == "average_precision":
-            top_name = "top_{}_{}_ap_validation_test".format(slug(hospital), slug(target))
-        else:
-            top_name = "top_{}_{}_{}_validation_test".format(slug(hospital), slug(target), slug(metric))
+        metric_token = "AP" if str(metric).casefold() == "average_precision" else filename_token(metric)
+        top_name = "validation_test_{}_{}_{}".format(
+            filename_token(hospital), filename_token(target), metric_token
+        )
         save(fig, top_name, "Best validation-selected combination per model: " + title)
 
         # The heatmap is the complete model × preprocessing matrix. It must
@@ -544,7 +531,7 @@ def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
         ax.set(xticks=np.arange(len(heat.columns)),
                xticklabels=[MODEL_SHORT.get(str(model), str(model)) for model in heat.columns],
                yticks=np.arange(len(heat)), yticklabels=heat.index,
-               title="Validation {} — all combinations\n{}".format(metric, title))
+               title="Validation {} — all combinations\n{}".format(metric_label(metric), title))
         plt.setp(ax.get_xticklabels(), rotation=35, ha="right")
         ax.tick_params(axis="both", labelsize=7, pad=4)
         ax.set_xticks(np.arange(len(heat.columns) + 1) - .5, minor=True)
@@ -561,9 +548,10 @@ def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
                             fontweight="bold", color="black" if luminance > .55 else "white")
                 else:
                     ax.text(j, i, "N/A", ha="center", va="center", fontsize=6.5, color="#555555")
-        fig.colorbar(im, ax=ax, label=metric)
-        save(fig, "combinations__" + name,
-             "All model × preprocessing combinations (N/A means not run): " + title)
+        fig.colorbar(im, ax=ax, label=metric_label(metric))
+        save(fig, "heatmap_{}_{}_{}".format(
+                 filename_token(hospital), filename_token(target), metric_token
+             ), "All model × preprocessing combinations (N/A means not run): " + title, "heatmaps")
 
     if not valid.empty:
         # Make the oversampling comparison explicit. The general top-model
@@ -603,7 +591,9 @@ def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
                 ax.grid(axis="y", alpha=.2)
                 ax.legend(title="Oversampling")
             fig.suptitle(f"Oversampling comparison: {target}\nBest configuration per cohort and method")
-            save(fig, "oversampling_comparison__" + slug(target) + "__" + slug(metric),
+            save(fig, "validation_test_oversampling_{}_{}".format(
+                     filename_token(target), filename_token(metric)
+                 ),
                  f"Best no-oversampling versus oversampling configurations for {target} by cohort.")
 
         # Validation chooses one model in each stratum; show the selected model's
@@ -623,7 +613,7 @@ def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
                 ax.grid(axis="y", alpha=.2)
                 ax.legend()
             fig.suptitle("Best validation-selected model per hospital and target\nDifferent targets/populations; scores are descriptive", y=1.05)
-            save(fig, "targets_hospitals__" + slug(metric), "Best models by target and hospital; conditional-stage population differs from direct targets.")
+            save(fig, "validation_test_targets_hospitals_" + filename_token(metric), "Best models by target and hospital; conditional-stage population differs from direct targets.")
 
         # Keep the hospitalization-duration regression metric easy to find in
         # the gallery, with lower MAE indicating better predictions.
@@ -641,7 +631,7 @@ def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
                 ax.grid(axis="y", alpha=.2)
                 ax.legend()
             fig.suptitle("Hospitalization duration prediction error by hospital\nLower MAE is better", y=1.05)
-            save(fig, "duracion_hospitalizacion_mae_by_hospital",
+            save(fig, "validation_test_hospitalization_duration_by_hospital",
                  "Validation-selected hospitalization-duration models; validation and held-out test MAE in days, lower is better.")
 
         # Continuous targets use regression metrics and benefit from prediction
@@ -677,39 +667,9 @@ def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
                 ax.grid(alpha=.2)
             title = "{} | {} | {}".format(job.hospital, job.model, job.feature_view)
             fig.suptitle("Regression diagnostics: " + target + "\n" + title)
-            name = ("regression_diagnostics__" + slug(target) + "__" + slug(job.hospital)
-                    + "__" + slug(job.model) + "__" + slug(job.feature_view))
-            save(fig, name, "Validation observed-versus-predicted and residual plots for the validation-selected " + target + " regressor.")
-
-        # Summarize the dimensionality entering the model under each
-        # preprocessing configuration; counts come from each fitted job audit.
-        footprint = valid.copy()
-        footprint["feature_count"] = pd.to_numeric(
-            footprint.get("feature_view_selected_columns", footprint.get("n_features")), errors="coerce"
-        )
-        footprint = footprint.dropna(subset=["feature_count"])
-        if not footprint.empty:
-            scenario = footprint.get("missingness_scenario", footprint.get("drop50", ""))
-            footprint["preprocessing"] = ("impute=" + footprint.imputation_method.astype(str)
-                                           + " | missingness=" + scenario.astype(str))
-            order = sorted(footprint.preprocessing.unique())
-            fig, ax = plt.subplots(figsize=(max(10, len(order) * .8), 6))
-            data = [footprint.loc[footprint.preprocessing == label, "feature_count"] for label in order]
-            ax.boxplot(data, tick_labels=order, showfliers=False)
-            ax.set(ylabel="Input features selected by feature view", title="Preprocessing feature counts across completed jobs")
-            plt.setp(ax.get_xticklabels(), rotation=35, ha="right")
-            ax.grid(axis="y", alpha=.2)
-            save(fig, "preprocessing_feature_counts", "Feature dimensionality entering preprocessing by imputation and missingness-filter setting.")
-
-        methods = pd.read_csv(reports / "method_rankings.csv", keep_default_na=False)
-        fig, axes = plt.subplots(2, 2, figsize=(13, 9))
-        for ax, factor in zip(axes.flat, ("model", "imputation_method", "missingness_scenario", "feature_view")):
-            rows = methods[methods.factor == factor].sort_values("mean_relative_score")
-            ax.barh(rows.method.astype(str), rows.mean_relative_score, color="#176b87")
-            ax.set(xlim=(0, 1), xlabel="Mean relative validation rank (higher is better)", title=factor)
-            ax.grid(axis="x", alpha=.2)
-        fig.suptitle("Overall methods: equal weight per available hospital/target stratum\nVerified settings only; absent methods need valid results. See method_rankings.csv for coverage")
-        save(fig, "overall_methods", "Overall method performance using within-stratum ranks, not raw scores across different targets.")
+            name = ("scatterplot_regression_" + filename_token(target) + "_" + filename_token(job.hospital)
+                    + "_" + filename_token(job.model) + "_" + filename_token(job.feature_view))
+            save(fig, name, "Validation observed-versus-predicted and residual plots for the validation-selected " + target + " regressor.", "scatterplots")
 
         # LOCO diagnostics are stored once per job and can involve thousands
         # of CSV reads. Select the top-N within each model family so the
@@ -729,10 +689,10 @@ def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
             ax.set(xlabel="Pooled validation main metric", ylabel="Leave-one-hospital-out main metric",
                    title="Hospital generalization across combinations")
             ax.legend()
-            save(fig, "hospital_generalization", "Pooled versus leave-one-hospital-out validation; available jobs only.")
+            save(fig, "scatterplot_pooled_vs_heldout_" + filename_token(metric), "Pooled versus leave-one-hospital-out validation; available jobs only.", "scatterplots")
 
             points = generalization_points(loco)
-            points.to_csv(reports / "hospital_generalization_points.csv", index=False)
+            points.to_csv(reports / "scatterplot_pooled_vs_heldout_points.csv", index=False)
             colors = {
                 "all": "#666666", "RS": "#0072B2", "RYC": "#D55E00",
                 "VH": "#009E73", "VR": "#CC79A7",
@@ -774,27 +734,27 @@ def plot(table, reports, top_n=15, heatmap_palette="magma", render_jobs=True):
                     shape_handles = [Line2D([], [], color="#333333", marker=shapes[c], linestyle="",
                                            markersize=8, label=c) for c in categories]
                     ax.legend(handles=shape_handles, title=shape_label, loc="upper left", bbox_to_anchor=(1.02, .65))
-                    name = "hospital_generalization_by_hospital_" + shape + "__" + slug(metric)
+                    name = "scatterplot_heldout_hospital_by_{}_{}".format(shape, filename_token(metric))
                     if target is not None:
-                        name += "__target_" + slug(target)
+                        name += "_target_" + filename_token(target)
                     caption = "Hospital colours and {} shapes: pooled versus held-out-hospital validation. all is the combined LOCO score.".format(shape_label.lower())
                     if target is not None:
                         caption = str(target) + ": " + caption + " Axes match the other target panels."
-                    save(fig, name, caption)
+                    save(fig, name, caption, "scatterplots")
 
     coverage = table.assign(coverage_status=table.status + " / " + table.settings_status)
     status = coverage.groupby(["hospital", "coverage_status"]).size().unstack(fill_value=0)
     fig, ax = plt.subplots(figsize=(8, 4))
     status.plot.bar(stacked=True, ax=ax, rot=0, colormap="Set2")
     ax.set(title="Job completion by hospital", ylabel="Matrix jobs")
-    save(fig, "job_coverage", "Missing, unsuccessful or mismatched jobs remain visible and are excluded from rankings.")
-    cards = "\n".join('<section><h2>{}</h2><a href="{}.png">High-definition PNG</a><br><img loading="lazy" src="{}.png"></section>'.format(
-        html.escape(caption), name, name) for name, caption in files)
+    save(fig, "validation_test_job_coverage", "Missing, unsuccessful or mismatched jobs remain visible and are excluded from rankings.")
+    cards = "\n".join('<section><h2>{}</h2><a href="{}">High-definition PNG</a><br><img loading="lazy" src="{}"></section>'.format(
+        caption, name, name) for name, caption in files)
     (output / "index.html").write_text('''<!doctype html><html><head><meta charset="utf-8">
 <title>BACTHECOM benchmark results</title><style>body{font-family:system-ui;max-width:1400px;margin:32px auto;padding:0 24px;color:#17313d}img{max-width:100%}section{border-top:1px solid #ddd;margin-top:32px}h2{font-size:20px}</style></head><body>
 <h1>BACTHECOM benchmark results</h1><p>Models are selected using validation metrics within each hospital and target. Test scores describe those same models.</p>
 <p>“all” is the pooled cohort; separate hospital results use models trained on that hospital. Conditional-stage results describe early death among 30-day deaths, not a complete two-stage pipeline. Scores across targets have different populations and prevalence.</p>
-<p><a href="../model_rankings.csv">All job metrics and rankings</a> · <a href="../method_rankings.csv">Overall methods</a> · <a href="../job_coverage.csv">Coverage</a> · <a href="job_plots.html">Per-job diagnostic plots</a></p>
+<p><a href="../model_rankings.csv">All job metrics and rankings</a> · <a href="../method_rankings.csv">Method rankings</a> · <a href="../job_coverage.csv">Coverage</a></p>
 ''' + '<p><strong>Ranked {} of {} jobs. {} jobs have preprocessing settings that disagree with their matrix labels.</strong> Unverified or mismatched jobs remain in the CSV but are excluded from plots and rankings.</p>'.format(
         len(valid), len(table), int((table.settings_status == "mismatch").sum())) + cards + "</body></html>\n")
     print("Wrote {} aggregate PNG plots and {} per-job diagnostic plots: {}".format(

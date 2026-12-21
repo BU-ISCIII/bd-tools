@@ -153,6 +153,7 @@ def prepare(master_path: Path, output_root: Path, *, input_csv: Path | None = No
     config["feature_views"] = deepcopy(matrix_spec["feature_views"])
     config["data"]["input_csv"] = str(configured_csv)
     config["data"]["hospital_filter"] = "all"
+    config.setdefault("tracking", {})["source_config"] = str(master_path)
     # The new missing_data_strategy axis owns AE expansion. Keep the base job
     # list to one non-AE representation; run_matrix_job selects the requested
     # AE variant explicitly for each generated row.

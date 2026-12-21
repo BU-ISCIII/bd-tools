@@ -591,6 +591,7 @@ class BenchmarkPreprocessor(BaseEstimator, TransformerMixin):
         iqr_outlier_handling: str = "none",
         iqr_multiplier: float = 3.0,
         add_missingness_mask: bool = False,
+        n_jobs: int = 1,
     ):
         self.numeric_columns = numeric_columns
         self.categorical_columns = categorical_columns
@@ -604,6 +605,7 @@ class BenchmarkPreprocessor(BaseEstimator, TransformerMixin):
         self.iqr_outlier_handling = iqr_outlier_handling
         self.iqr_multiplier = iqr_multiplier
         self.add_missingness_mask = add_missingness_mask
+        self.n_jobs = n_jobs
 
     def fit(self, X, y=None):
         # Called by sklearn Pipeline.fit on training rows only. Everything
@@ -653,6 +655,7 @@ class BenchmarkPreprocessor(BaseEstimator, TransformerMixin):
             qcut_bins=self.qcut_bins,
             iqr_outlier_handling=self.iqr_outlier_handling,
             iqr_multiplier=self.iqr_multiplier,
+            n_jobs=self.n_jobs,
         )
         self.numeric_pipeline_.fit(X[numeric_columns], y)
 
@@ -763,6 +766,7 @@ class NumericFeatureBuilder(BaseEstimator, TransformerMixin):
         qcut_bins: int = 4,
         iqr_outlier_handling: str = "none",
         iqr_multiplier: float = 3.0,
+        n_jobs: int = 1,
     ):
         self.impute_numeric = impute_numeric
         self.scale = scale
@@ -770,6 +774,7 @@ class NumericFeatureBuilder(BaseEstimator, TransformerMixin):
         self.qcut_bins = qcut_bins
         self.iqr_outlier_handling = iqr_outlier_handling
         self.iqr_multiplier = iqr_multiplier
+        self.n_jobs = n_jobs
 
     def fit(self, X, y=None):
         X = (
@@ -844,7 +849,10 @@ class NumericFeatureBuilder(BaseEstimator, TransformerMixin):
             self.scaler_ = None
             imputed = expanded.to_numpy(dtype=float)
         else:
-            self.imputer_ = _simple_imputer(strategy=self.impute_numeric)
+            self.imputer_ = _simple_imputer(
+                strategy=self.impute_numeric,
+                n_jobs=self.n_jobs,
+            )
             if self.impute_numeric == "mice":
                 # IterativeImputer can extrapolate wildly on highly collinear
                 # clinical variables. Keep imputations within the finite range
@@ -964,6 +972,7 @@ def build_benchmark_pipeline(
         iqr_outlier_handling=job.feature_policy.iqr_outlier_handling,
         iqr_multiplier=job.feature_policy.iqr_multiplier,
         add_missingness_mask=job.missingness_indicators,
+        n_jobs=n_jobs,
     )
     base_estimator = model_spec.build_estimator(
         task_type=("binary" if job.target.task_type == "conditional_binary" else job.target.task_type),
@@ -1110,6 +1119,7 @@ def build_preprocessor(
     iqr_outlier_handling: str = "none",
     iqr_multiplier: float = 3.0,
     add_missingness_mask: bool = False,
+    n_jobs: int = 1,
 ) -> BenchmarkPreprocessor:
     return BenchmarkPreprocessor(
         numeric_columns=numeric_columns,
@@ -1124,6 +1134,7 @@ def build_preprocessor(
         iqr_outlier_handling=iqr_outlier_handling,
         iqr_multiplier=iqr_multiplier,
         add_missingness_mask=add_missingness_mask,
+        n_jobs=n_jobs,
     )
 
 
@@ -1196,7 +1207,7 @@ def _one_hot_encoder() -> OneHotEncoder:
         return OneHotEncoder(handle_unknown="ignore", sparse=False)
 
 
-def _simple_imputer(strategy: str):
+def _simple_imputer(strategy: str, n_jobs: int = 1):
     if strategy == "knn":
         try:
             return KNNImputer(n_neighbors=5, keep_empty_features=True)
@@ -1215,7 +1226,7 @@ def _simple_imputer(strategy: str):
                 n_estimators=100,
                 max_features="sqrt",
                 min_samples_leaf=2,
-                n_jobs=1,
+                n_jobs=max(1, int(n_jobs)),
                 random_state=42,
             ),
             initial_strategy="median",

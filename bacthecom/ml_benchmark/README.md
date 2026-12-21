@@ -641,3 +641,92 @@ split:
 With this strategy, `test_size` controls the outer held-out test split.
 `cv_splits` controls the validation folds created only within the training
 subset.
+# MLflow tracking
+
+Benchmark jobs can mirror their metadata and safe evaluation artifacts to
+MLflow without changing the existing filesystem benchmark contract. Configure
+the `tracking` block in `config/bacthecom.yml`. The canonical BACTHECOM setup
+uses the shared SQLite database under `ANALYSIS/03-ML_BENCHMARK`; set
+`MLFLOW_TRACKING_URI` to override it with a shared MLflow server or database.
+The deprecated filesystem backend (`mlruns`) should not be used with current
+MLflow versions.
+
+The existing `output_dir/jobs/<job>/` files remain the source of truth for the
+local collection and plotting utilities. MLflow is an indexed comparison and
+reproducibility layer; artifact uploads are optional and disabled in the
+canonical benchmark because those files already exist on the HPC filesystem.
+One MLflow run is created for every matrix combination,
+with independent identity fields for:
+
+- benchmark/output directory and combination name;
+- target, hospital, model, feature view and feature set;
+- imputation, missingness threshold/indicators, oversampling and autoencoder
+  representation;
+- validation strategy, fold count, random seed and Slurm job identifiers.
+
+If `tracking.experiment` is `auto`, the experiment is derived from
+`output_dir`. For prepared HPC runs whose output points to
+`<benchmark-run>/results`, the parent benchmark directory name is used. An
+optional `MLFLOW_PARENT_RUN_ID` environment variable adds the standard
+`mlflow.parentRunId` tag for parent/child organization across Slurm processes.
+
+Each run logs flattened, queryable parameters from the job and resolved
+configuration, including preprocessing, normalization/scaling, imputation,
+feature selection, class balancing, threshold selection, model parameters,
+random seed and validation settings. Full configuration files are stored as
+artifacts rather than relying only on flattened MLflow parameters.
+
+Reproducibility artifacts are stored under `config/`:
+
+- original/source and resolved YAML/JSON configuration;
+- clinical biochemical reference ranges when available;
+- Git commit, branch and working-tree status;
+- dataset SHA-256, dimensions and class prevalence;
+- Python, MLflow and installed modelling-library versions.
+
+Evaluation metrics are logged with explicit scopes such as
+`training_resubstitution`, `validation_cv`, `validation/<evaluation>/fold_N`,
+`validation_by_hospital/<hospital>`, and `test_by_hospital/<hospital>`. Binary
+metrics include PR-AUC/average precision, ROC-AUC, F2, sensitivity,
+specificity, precision, Brier score, prevalence and mean predicted
+probability, when mathematically defined. Existing `cv_results.csv` and
+hospital split-balance outputs are also retained as evaluation artifacts.
+
+Artifacts are organized as:
+
+```text
+config/             reproducibility and configuration snapshots
+evaluation/         summaries, fold results, split balance, thresholds
+preprocessing/      non-patient preprocessing audits
+feature_selection/  selected features and RFECV history
+reports/            generated plots/reports, when present
+models/             fitted_pipeline.joblib, when enabled
+```
+
+Patient-level prediction CSVs, synthetic episodes and row-level IQR values are
+not uploaded by the MLflow adapter. They remain local artifacts for the
+existing audit workflow. This avoids unnecessary duplication and accidental
+exposure of identifiable data.
+
+The complete fitted sklearn pipeline can be serialized as
+`fitted_pipeline.joblib` with `tracking.save_fitted_pipeline: true`. For
+selected candidate runs, `tracking.log_model: true` additionally logs it as
+an MLflow sklearn model with an input schema. This is intentionally opt-in for
+large benchmark matrices; the model contains project-specific transformers,
+so the logged software metadata and BACTHECOM package version must accompany
+deployment.
+
+Runtime metrics include elapsed time and peak resident memory when available;
+Slurm job and array identifiers are logged as tags/parameters. MLflow
+initialization is serialized for concurrent SQLite workers, and non-strict
+tracking failures do not interrupt the benchmark. Set `tracking.strict: true`
+when missing or failed tracking must fail the job.
+
+Launch the UI for the shared database with:
+
+```bash
+ANALYSIS/03-ML_BENCHMARK/_99_launch_mlflow.sh
+```
+
+The MLflow database is metadata only; the dated benchmark directories remain
+needed to reproduce full local reports and patient-level audits.

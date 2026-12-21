@@ -2,7 +2,7 @@
 # `data.input_csv` is the combined cohort table. Centro selection is applied
 # by the runner immediately after reading this CSV.
 data:
-  input_csv: /data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/ANALYSIS/01-PREPROCESS/20261210_bacthecom_v17/cohort/20261210_bacthecom_v17_urgencias_filtered.csv
+  input_csv: /data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/ANALYSIS/01-PREPROCESS/20261217_bacthecom_v20/cohort/20261217_bacthecom_v20_filtered.csv
   centro_column: centro
   centro_filter: all
   weight_column: null
@@ -19,7 +19,27 @@ data:
     - estancia_prolongada_7d
     - estancia_prolongada_14d
     - estancia_prolongada_30d
-output_dir: 01-output_ml_benchmark_cohort_missingness_imputation_urgencias
+output_dir: 01-output_ml_benchmark_cohort_norm_ranges_no_admission_vh_no_empirico
+
+# MLflow mirrors benchmark metadata and generated artifacts. Existing local
+# job directories remain available for reproducibility and backward compatibility.
+tracking:
+  enabled: true
+  strict: false
+  # Derive the experiment name from output_dir. Prepared runs use the parent
+  # benchmark directory when output_dir points to its results/ subdirectory.
+  experiment: auto
+  # SQLite is used instead of the deprecated MLflow file-store backend.
+  # Relative paths resolve from the benchmark process working directory.
+  tracking_uri: sqlite:////data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/ANALYSIS/03-ML_BENCHMARK/bacthecom_benchmark_mlflow/bacthecom_benchmark_mlflow.db
+  # Job artifacts are already stored in the HPC results tree. Keep MLflow as a
+  # lightweight metadata/metrics index instead of duplicating every CSV and
+  # report into the tracking backend.
+  log_artifacts: false
+  # Enable only for selected candidate jobs when a portable MLflow copy is
+  # explicitly required.
+  save_fitted_pipeline: false
+  log_model: false
 
 # Optional fold-fitted representation learning. The baseline is always present
 # as AE-0 (architecture=none), and the explicit variants below are added to the
@@ -40,7 +60,8 @@ split:
   test_size: 0.35
   random_state: 42
   stratify: true
-  evaluations: [stratified_pooled, leave_one_cohort_out]
+  evaluations: 
+    - stratified_pooled
   cohort_column: centro
 
 row_filters:

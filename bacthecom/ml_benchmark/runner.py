@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import asdict
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Dict
 
 import numpy as np
 import pandas as pd
+import joblib
 from sklearn.base import clone
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
     balanced_accuracy_score,
+    brier_score_loss,
     classification_report,
+    confusion_matrix,
+    fbeta_score,
     f1_score,
     log_loss,
     mean_absolute_error,
@@ -36,6 +41,7 @@ from .pipeline import infer_column_types
 from .reporting import job_output_dir, write_diagnostics_manifest, write_job_summary
 from .resources import configure_resources
 from .types import BenchmarkConfig, BenchmarkJob, DiagnosticResult, PipelineBuildResult
+from bacthecom.tracking import TrackingSession
 
 
 SUPPORTED_TRAINING_MODELS = {
@@ -509,6 +515,114 @@ def _tuning_cv_score(
 
 
 def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False) -> Dict[str, Any]:
+    """Run one benchmark job and mirror it to MLflow when configured."""
+    output_dir = job_output_dir(
+        get_output_dir(config), job, config.raw.get("job_context")
+    )
+    tags = {
+        "workflow": "benchmark",
+        "run_role": "combination",
+        "job": job.slug,
+        "combination_name": job.slug,
+        "target": job.target.name,
+        "model": job.model_name,
+        "hospital": str(config.raw.get("data", {}).get("hospital_filter", "all")),
+        "feature_view": job.feature_view.name,
+        "feature_set": job.feature_set.name,
+        "imputation": job.feature_policy.impute_numeric,
+        "oversampling": job.oversampling,
+        "validation_strategy": config.split.strategy,
+        "cv_splits": config.split.cv_splits,
+        "random_seed": config.split.random_state,
+        "benchmark_run_id": output_dir.parents[2].name if len(output_dir.parents) > 2 else output_dir.parent.name,
+        "benchmark_output_dir": str(get_output_dir(config)),
+        "summary_path": str(output_dir / "summary.json"),
+        "config_path": str(config.path),
+    }
+    with TrackingSession(
+        config,
+        job.slug,
+        params=asdict(job),
+        tags=tags,
+    ) as tracking:
+        try:
+            result = _run_job(config, job, dry_run=dry_run)
+        except ValueError as error:
+            # A small hospital/target subset can become impossible to
+            # evaluate after the patient-grouped holdout. Do not turn that
+            # expected data limitation into a failed Slurm array task.
+            message = str(error)
+            if "Need at least two patient groups per target/hospital stratum" not in message:
+                raise
+            resources = configure_resources(
+                int(config.raw.get("compute", {}).get("default_n_jobs", 1))
+            )
+            diagnostics = [DiagnosticResult(
+                name="stratified_grouped_cv",
+                status="not_applicable",
+                message=message,
+                metadata={
+                    "reason": "insufficient patient groups in at least one target/hospital stratum",
+                    "hospital": config.raw.get("data", {}).get("hospital_filter", "all"),
+                },
+            )]
+            write_diagnostics_manifest(output_dir, diagnostics)
+            write_job_summary(
+                output_dir,
+                job=job,
+                status="not_applicable",
+                resources=resources,
+                diagnostic_results=diagnostics,
+            )
+            tracking.set_tag("status", "not_applicable")
+            tracking.set_tag("skip_reason", "insufficient_patient_groups_for_stratified_cv")
+            result = {
+                "job": job.slug,
+                "status": "not_applicable",
+                "output_dir": str(output_dir),
+                "resources": asdict(resources),
+            }
+        tracking.log_params({
+            "job": asdict(job),
+            "config": config.raw,
+            "model_parameters": result.get("model_parameters", {}),
+            "dataset_summary": result.get("dataset_summary", {}),
+            "tuning": result.get("tuning", {}),
+            "threshold_selection": result.get("threshold_selection", {}),
+            "resources": result.get("resources", {}),
+        })
+        tracking_data_path = config.raw.get("data", {}).get("input_csv") or config.raw.get("data", {}).get("path", "")
+        tracking_data_path = Path(tracking_data_path)
+        tracking.log_benchmark_context(
+            config,
+            job=asdict(job),
+            output_dir=output_dir,
+            data_path=(
+                tracking_data_path
+                if tracking_data_path.is_absolute()
+                else config.path.parent / tracking_data_path
+            ),
+            dataset_summary=result.get("dataset_summary"),
+        )
+        tracking.log_metrics(result.get("metrics", {}))
+        tracking.log_benchmark_fold_metrics(output_dir)
+        tracking.log_benchmark_artifacts(output_dir)
+        fitted_pipeline = result.pop("fitted_pipeline", None)
+        tracking.log_model(
+            fitted_pipeline,
+            input_columns=result.get("input_columns"),
+            input_dtypes=result.get("input_dtypes"),
+        )
+        result.pop("input_columns", None)
+        result.pop("input_dtypes", None)
+        for internal_key in ("model_parameters", "dataset_summary", "tuning", "threshold_selection", "resources"):
+            result.pop(internal_key, None)
+        if tracking.run_id:
+            result["mlflow_run_id"] = tracking.run_id
+        return result
+
+
+def _run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False) -> Dict[str, Any]:
     resources = configure_resources(
         int(config.raw.get("compute", {}).get("default_n_jobs", 1))
     )
@@ -652,6 +766,22 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
         synthetic_output_path=output_dir / "synthetic_episodes" / "test_training_fit.csv",
         episode_identifiers=prepared["episode_identifiers"],
     )
+    training_pred = pd.Series(
+        np.asarray(final_estimator.predict(split_data["X_train"])).ravel(),
+        index=split_data["X_train"].index,
+    )
+    training_proba = (
+        _predict_proba(final_estimator, split_data["X_train"])
+        if _model_task_type(job) != "continuous" else None
+    )
+    training_metrics = _aggregate_metrics(
+        y_true=split_data["y_train"],
+        y_pred=training_pred,
+        proba=training_proba,
+        classes=_estimator_classes(final_estimator),
+        task_type=_model_task_type(job),
+        positive_label=job.target.positive_label,
+    )
     if threshold_report is not None:
         positive_label = 1 if job.target.positive_label is None else job.target.positive_label
         score_column = _probability_column_for_label(test_predictions.columns, positive_label)
@@ -670,9 +800,24 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
             json.dumps(threshold_report, indent=2), encoding="utf-8"
         )
     metrics = {
+        "training_resubstitution": training_metrics,
         "validation_cv": validation_metrics,
         "test": test_metrics,
     }
+    metrics["validation_by_hospital"] = _metrics_by_hospital(
+        predictions,
+        split_data.get("cohort_train"),
+        classes=split_data["classes"],
+        task_type=_model_task_type(job),
+        positive_label=job.target.positive_label,
+    )
+    metrics["test_by_hospital"] = _metrics_by_hospital(
+        test_predictions,
+        prepared.get("cohort_values"),
+        classes=split_data["classes"],
+        task_type=_model_task_type(job),
+        positive_label=job.target.positive_label,
+    )
 
     evaluation_files = []
     cohort_values = prepared.get("cohort_values")
@@ -740,6 +885,27 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
         build_result=build_result,
         job=job,
     )
+    model_parameters = {
+        str(key): str(value)
+        for key, value in final_estimator.get_params(deep=True).items()
+    }
+    tracking_settings = config.raw.get("tracking", {}) or {}
+    model_path = None
+    if tracking_settings.get("save_fitted_pipeline", False):
+        model_path = output_dir / "fitted_pipeline.joblib"
+        joblib.dump(final_estimator, model_path)
+    dataset_summary = {
+        "rows": int(len(prepared["X"])),
+        "features": int(prepared["X"].shape[1]),
+        "class_counts": {
+            str(key): int(value)
+            for key, value in prepared["y"].value_counts(dropna=False).items()
+        },
+        "class_prevalence": {
+            str(key): float(value)
+            for key, value in prepared["y"].value_counts(normalize=True, dropna=False).items()
+        },
+    }
     cache_index_path = _write_feature_selection_cache_index(get_output_dir(config))
 
     diagnostics = [
@@ -813,6 +979,8 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
             },
         )
     ]
+    if model_path is not None:
+        diagnostics[0].files.append("fitted_pipeline.joblib")
     write_diagnostics_manifest(output_dir, diagnostics)
     write_job_summary(
         output_dir,
@@ -846,6 +1014,11 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
                 if cache_index_path is not None
                 else None
             ),
+            "model_parameters": model_parameters,
+            "dataset_summary": dataset_summary,
+            "fitted_pipeline": str(model_path) if model_path else None,
+            "tuning": tuning_result["summary"],
+            "threshold_selection": threshold_report,
             "feature_view_resolution": {
                 "selected_columns": prepared["feature_columns"],
                 "excluded_columns": prepared["feature_view_resolution"].excluded_columns,
@@ -868,7 +1041,16 @@ def run_job(config: BenchmarkConfig, job: BenchmarkJob, *, dry_run: bool = False
         "job": job.slug,
         "status": "completed",
         "metrics": metrics,
+        "model_parameters": model_parameters,
+        "dataset_summary": dataset_summary,
+        "tuning": tuning_result["summary"],
+        "threshold_selection": threshold_report,
+        "fitted_pipeline": final_estimator if config.raw.get("tracking", {}).get("log_model", False) else None,
+        "input_columns": list(prepared["X"].columns),
+        "input_dtypes": {str(column): str(dtype) for column, dtype in prepared["X"].dtypes.items()},
         "output_dir": str(output_dir),
+        "model_path": str(model_path) if model_path else None,
+        "resources": asdict(resources),
     }
 
 
@@ -2477,13 +2659,27 @@ def _aggregate_metrics(
         positive = positive_label if positive_label is not None else classes[-1]
         positive_idx = classes.index(positive) if positive in classes else 1
         y_score = proba[:, positive_idx]
+        y_binary = pd.Series(y_true).map(lambda value: 1 if value == positive else 0)
+        y_pred_binary = pd.Series(y_pred).map(lambda value: 1 if value == positive else 0)
+        tn, fp, fn, tp = confusion_matrix(
+            y_binary, y_pred_binary, labels=[0, 1]
+        ).ravel()
         metrics["roc_auc"] = _safe_metric(roc_auc_score, y_true, y_score)
         metrics["average_precision"] = _safe_metric(
             average_precision_score,
-            pd.Series(y_true).map(lambda value: 1 if value == positive else 0),
+            y_binary,
             y_score,
         )
         metrics["log_loss"] = _safe_metric(log_loss, y_true, proba, labels=classes)
+        metrics["precision"] = _safe_metric(precision_score, y_binary, y_pred_binary, zero_division=0)
+        metrics["sensitivity"] = _safe_metric(recall_score, y_binary, y_pred_binary, zero_division=0)
+        metrics["specificity"] = float(tn / (tn + fp)) if (tn + fp) else None
+        metrics["f2"] = _safe_metric(fbeta_score, y_binary, y_pred_binary, beta=2, zero_division=0)
+        metrics["brier_score"] = _safe_metric(brier_score_loss, y_binary, y_score)
+        metrics["calibration_ece"] = _expected_calibration_error(y_binary.to_numpy(), y_score)
+        metrics["prevalence"] = float(y_binary.mean())
+        metrics["mean_predicted_probability"] = float(np.mean(y_score))
+        metrics["threshold"] = 0.5
     elif task_type == "multiclass" and len(classes) > 2:
         metrics["roc_auc_ovr"] = _safe_metric(
             roc_auc_score,
@@ -2495,6 +2691,52 @@ def _aggregate_metrics(
         )
         metrics["log_loss"] = _safe_metric(log_loss, y_true, proba, labels=classes)
     return metrics
+
+
+def _metrics_by_hospital(
+    predictions: pd.DataFrame,
+    cohort_values: pd.Series | None,
+    *,
+    classes: list[Any],
+    task_type: str,
+    positive_label: Any | None,
+) -> Dict[str, Dict[str, Any]]:
+    if cohort_values is None or "row_index" not in predictions:
+        return {}
+    row_indices = pd.Index(predictions["row_index"].tolist())
+    aligned = cohort_values.reindex(row_indices).astype("string").fillna("<missing>")
+    result: Dict[str, Dict[str, Any]] = {}
+    for hospital in sorted(aligned.unique().tolist(), key=str):
+        mask = aligned.eq(hospital).to_numpy()
+        subset = predictions.loc[mask]
+        result[str(hospital)] = _aggregate_metrics(
+            y_true=subset["y_true"],
+            y_pred=subset["y_pred"],
+            proba=_prediction_probabilities(subset),
+            classes=classes,
+            task_type=task_type,
+            positive_label=positive_label,
+        )
+    return result
+
+
+def _expected_calibration_error(y_true: np.ndarray, y_score: np.ndarray, bins: int = 10) -> float | None:
+    """Compute fixed-width expected calibration error without storing predictions."""
+    y_true = np.asarray(y_true, dtype=float)
+    y_score = np.asarray(y_score, dtype=float)
+    if y_true.size == 0:
+        return None
+    edges = np.linspace(0.0, 1.0, bins + 1)
+    bucket = np.minimum(np.digitize(y_score, edges[1:-1], right=False), bins - 1)
+    error = 0.0
+    for index in range(bins):
+        selected = bucket == index
+        if not np.any(selected):
+            continue
+        error += float(np.mean(selected)) * abs(
+            float(np.mean(y_true[selected])) - float(np.mean(y_score[selected]))
+        )
+    return float(error)
 
 
 def _metric_label_key(value: Any) -> str:
