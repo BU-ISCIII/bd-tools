@@ -10,10 +10,10 @@
   "defaults": {
     "model_type": "catb",
     "binary_trials": 1000,
-    "cv_splits": 5,
+    "cv_splits": 3,
     "test_size": 0.35,
     "random_state": 42,
-    "na_perc_limit": 0.2,
+    "na_perc_limit": 0.5,
     "max_features": 200,
     "max_corr": 0.99,
     "skip_rfecv": false,
@@ -34,9 +34,54 @@
       "partition": "long_idx"
     }
   },
+  "benchmark_staged_pairs": [
+    {
+      "scope": "etiology",
+      "gate_target": "infected_yes_no",
+      "target": "resultado_hemo_gnbselected_binary",
+      "negative_label": "nonGNBSelected"
+    },
+    {
+      "scope": "etiology",
+      "gate_target": "infected_yes_no_wother_cultures",
+      "target": "resultado_inf_gnbselected_binary",
+      "negative_label": "nonGNBSelected"
+    },
+    {
+      "scope": "etiology",
+      "gate_target": "infected_yes_no",
+      "target": "resultado_hemo_gnball_binary",
+      "negative_label": "nonGNBall"
+    },
+    {
+      "scope": "etiology",
+      "gate_target": "infected_yes_no_wother_cultures",
+      "target": "resultado_inf_gnball_binary",
+      "negative_label": "nonGNBall"
+    },
+    {
+      "scope": "resistance",
+      "gate_target": "infected_yes_no",
+      "target": "resistente_cefalosporina",
+      "negative_label": "NEGATIVE"
+    },
+    {
+      "scope": "resistance",
+      "gate_target": "infected_yes_no_wother_cultures",
+      "target": "resistente_cefalosporina",
+      "negative_label": "NEGATIVE"
+    }
+  ],
+  "benchmark_slurm": {
+    "time": "48:00:00",
+    "ntasks": 1,
+    "cpus_per_task": 8,
+    "memory": "64G",
+    "partition": "long_idx"
+  },
   "scopes": {
     "sepsis": {
-      "directory": "03-SEPSIS",
+      "directory": "03-TRAINING/01-SEPSIS",
       "optuna_database": "optuna_studies/sepsis_optuna.db",
       "study_prefix": "sepsis_{model_type}",
       "runs": [
@@ -45,7 +90,7 @@
       ]
     },
     "etiology": {
-      "directory": "04-ETIOLOGY",
+      "directory": "03-TRAINING/02-ETIOLOGY",
       "optuna_database": "optuna_studies/etiology_optuna.db",
       "study_prefix": "etiology_{model_type}",
       "runs": [
@@ -63,7 +108,8 @@
         {"name":"direct_urinario_gnbselected_binary_20f","enabled":true,"skip_l2_gate":true,"etiology_target":"resultado_inf_gnbselected","etiology_stage2_mode":"binary","level2_focus":["urinario"],"max_features":20},
         {"name":"direct_urinario_gnball_binary","enabled":true,"skip_l2_gate":true,"etiology_target":"resultado_inf_gnball","etiology_stage2_mode":"binary","level2_focus":["urinario"]},
         {"name":"direct_urinario_gnball_binary_20f","enabled":true,"skip_l2_gate":true,"etiology_target":"resultado_inf_gnball","etiology_stage2_mode":"binary","level2_focus":["urinario"],"max_features":20},
-         
+
+
         {"name":"staged_hemocultivo_gnbselected_binary","enabled":true,"etiology_gate_target":"infected_yes_no","etiology_target":"resultado_hemo_gnb_selected","etiology_stage2_mode":"binary"},
         {"name":"staged_hemocultivo_gnbselected_binary_20f","enabled":true,"etiology_gate_target":"infected_yes_no","etiology_target":"resultado_hemo_gnb_selected","etiology_stage2_mode":"binary","max_features":20},     
         {"name":"staged_hemocultivo_gnball_binary","enabled":true,"etiology_gate_target":"infected_yes_no","etiology_target":"resultado_hemo_gnb_all","etiology_stage2_mode":"binary"},
@@ -86,7 +132,7 @@
       ]
     },
     "resistance": {
-      "directory": "05-RESISTANCE",
+      "directory": "03-TRAINING/03-RESISTANCE",
       "optuna_database": "optuna_studies/resistance_optuna.db",
       "study_prefix": "resistance_{model_type}",
       "runs": [

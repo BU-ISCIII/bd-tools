@@ -25,6 +25,18 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+class _StoreWithAlias(argparse.Action):
+    """Store a CLI value under its canonical and legacy namespace names."""
+
+    def __init__(self, *args, alias: str, **kwargs):
+        self.alias = alias
+        super().__init__(*args, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, self.alias, values)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     cfg = runtime_defaults()
     tcfg = cfg["training"]
@@ -223,6 +235,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     recall_group.add_argument(
         "--l3-gate-min-recall", "--set-resistance-gate-recall",
         dest="l3_gate_min_recall", type=_proportion,
+        action=_StoreWithAlias,
+        alias="set_resistance_gate_recall",
         default=tcfg.get(
             "l3_gate_min_recall", tcfg.get("set_resistance_gate_recall")
         ),
@@ -231,6 +245,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Optional Level 3 culture-positive gate recall target. "
             "This controls the first gate in resistance_gate mode."
         ),
+    )
+    parser.set_defaults(
+        set_resistance_gate_recall=tcfg.get(
+            "l3_gate_min_recall", tcfg.get("set_resistance_gate_recall")
+        )
     )
     recall_group.add_argument(
         "--l3-cef-min-recall", type=_proportion, default=None,
@@ -335,15 +354,64 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip saving SHAP value artifacts.",
     )
 
+    benchmark_group = parser.add_argument_group("Benchmark-derived training")
+    benchmark_group.add_argument(
+        "--benchmark-runs", type=Path,
+        help=("YAML exported by mepram.modelling.export_benchmark_models. "
+              "Use --benchmark-training for tuning, RFECV and evaluation of selected endpoints. "
+              "Each stage uses its own manifest algorithm/view/policies instead of the legacy --model-type. "
+              "Older full-refit manifests remain supported separately."),
+    )
+    benchmark_group.add_argument(
+        "--benchmark-stage", action="append", default=[], metavar="STAGE",
+        help="Select one manifest stage for full training (repeat only for legacy full refits).",
+    )
+
+    benchmark_group.add_argument(
+        "--benchmark-training", action="store_true",
+        help="Run full binary or multiclass training using one benchmark configuration, with tuning, OOF thresholds and reports.",
+    )
+    benchmark_group.add_argument(
+        "--benchmark-gate-stage", help="Manifest selection for stage 1; its algorithm, feature view and preprocessing are independent of --benchmark-stage (stage 2).",
+    )
+    benchmark_group.add_argument(
+        "--benchmark-gate-negative-label",
+        help="Stage-2 label assigned when the gate is negative (required for staged runs).",
+    )
+    benchmark_group.add_argument(
+        "--benchmark-stage2-cohort", choices=("oof_gate_positive", "true_gate_positive"),
+        default="oof_gate_positive", help="Training cohort for stage 2; test routing always uses the fitted gate.",
+    )
     return parser
 
 
 def main() -> None:
-    from .modelling import run_training
-
     start = perf_counter()
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.benchmark_gate_stage and not args.benchmark_training:
+        parser.error("--benchmark-gate-stage requires --benchmark-training")
+    if args.benchmark_training:
+        if not args.benchmark_runs or len(args.benchmark_stage) != 1:
+            parser.error("--benchmark-training requires --benchmark-runs and exactly one --benchmark-stage")
+        import yaml
+        manifest = yaml.safe_load(args.benchmark_runs.read_text())
+        run = manifest["runs"][args.benchmark_stage[0]]
+        if args.benchmark_gate_stage:
+            if run["target"] == "sepsis" or args.benchmark_gate_negative_label is None:
+                parser.error("Staged training requires a non-sepsis endpoint and --benchmark-gate-negative-label")
+        elif run["target"] == "sepsis":
+            if args.skip_level1 or not args.skip_level2 or not args.skip_level3:
+                parser.error("Sepsis benchmark training requires --skip-level2 --skip-level3")
+    elif args.benchmark_runs:
+        import yaml
+        if yaml.safe_load(args.benchmark_runs.read_text()).get("training_mode") == "benchmark_modelling":
+            parser.error("This manifest requires --benchmark-training and exactly one --benchmark-stage")
+    else:
+        if args.benchmark_stage:
+            parser.error("--benchmark-stage requires --benchmark-runs")
+    from .modelling import run_training
+
     run_training(args)
     print(f"\nElapsed: {(perf_counter() - start) / 60:.1f} min")
 

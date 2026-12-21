@@ -649,6 +649,11 @@ def render_report(ctx: ReportContext) -> str:
 
 def write_report_pair(folder: Path, output: Path | None = None) -> tuple[Path, Path | None]:
     folder = folder.resolve()
+    from .result_artifacts import discover_runs, render_results
+    if discover_runs(folder):
+        report_path = output.resolve() if output else folder / "README.md"
+        render_results(folder, report_path)
+        return report_path, None
     report_ctx = collect_report_context(folder)
     results_ctx = collect_results_context(folder)
 

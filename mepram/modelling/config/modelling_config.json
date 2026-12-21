@@ -1,7 +1,7 @@
 {
   "runtime_defaults": {
     "paths": {
-      "default_database_rel": "/data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/01-PREPROCESS/20260520_otros/20260520_otros_filtered.csv",
+      "default_database_rel": "/data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/01-PREPROCESS/20260702_base_corrected/20260702_base_corrected_filtered.csv",
       "default_output_rel": ""
     },
     "targets": {
@@ -17,7 +17,7 @@
     "training": {
       "model_type": "catb",
       "binary_trials": 10,
-      "cv_splits": 5,
+      "cv_splits": 3,
       "test_size": 0.35,
       "random_state": 42,
       "na_perc_limit": 0.2,
@@ -67,6 +67,7 @@
       "genital",
       "sistema nervioso central",
       "cateter venoso",
+      "catéter venoso",
       "vías altas respiratorias",
       "cardiovascular"
     ],

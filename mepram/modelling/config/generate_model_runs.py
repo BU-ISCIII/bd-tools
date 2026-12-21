@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 import shutil
@@ -12,8 +13,18 @@ from pathlib import Path
 from typing import Any
 import textwrap
 
+import yaml
+
 
 SCOPES = ("sepsis", "etiology", "resistance")
+BENCHMARK_STAGES = {
+    "sepsis": "sepsis",
+    "sepsis_top2": "sepsis",
+    "sepsis_top3": "sepsis",
+    "etiology_gate": "etiology",
+    "etiology_subtype": "etiology",
+    "resistance": "resistance",
+}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -23,7 +34,7 @@ class ConfigError(ValueError):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Generate MEPRAM SLURM jobs from JSON."
+        description="Generate MEPRAM Slurm jobs from benchmark winners or custom JSON/YAML runs."
     )
     p.add_argument(
         "--config",
@@ -34,6 +45,15 @@ def parse_args():
         "--workspace-root",
         type=Path,
         default=Path.cwd(),
+    )
+    p.add_argument(
+        "--source", choices=("custom", "benchmark", "both"), default="custom",
+        help="Custom strategies, benchmark full training, or both (default: custom).",
+    )
+    p.add_argument(
+        "--benchmark-runs", type=Path,
+        default=Path(__file__).resolve().with_name("benchmark_model_runs.yml"),
+        help="YAML exported by 02-ML_BENCHMARK/_07_export_model_runs.sh.",
     )
     p.add_argument(
         "--scope",
@@ -53,6 +73,16 @@ def parse_args():
         action="store_true",
     )
     return p.parse_args()
+
+
+def load_mapping(path: Path) -> dict:
+    """Accept the existing JSON schema or the same schema written as YAML."""
+    path = path.resolve()
+    raw = path.read_text(encoding="utf-8")
+    parsed = json.loads(raw) if path.suffix.lower() == ".json" else yaml.safe_load(raw)
+    if not isinstance(parsed, dict):
+        raise ConfigError(f"Configuration must be a mapping: {path}")
+    return parsed
 
 
 def q(v: Any) -> str:
@@ -441,6 +471,7 @@ def sbatch(
     mnt: Path,
     image: Path,
     pwd: Path,
+    bind_original: bool = False,
 ) -> str:
 
     s = r["slurm"]
@@ -448,6 +479,10 @@ def sbatch(
     args = "\n".join(
         f"    {q(x)}"
         for x in cmd
+    )
+    original_bind = (
+        f"    --bind {q(bind)}:{q(bind)} \\\n"
+        if bind_original else ""
     )
 
     return f'''#!/bin/bash
@@ -475,7 +510,7 @@ singularity exec \\
     --env SLURM_JOB_ID="$SLURM_JOB_ID" \\
     --containall \\
     --bind {q(bind)}:{q(mnt)} \\
-    --pwd {q(pwd)} \\
+{original_bind}    --pwd {q(pwd)} \\
     {q(image)} \\
     "${{CMD[@]}}"
 '''
@@ -594,26 +629,248 @@ for name in "${{NAMES[@]}}"; do
 
     fi
 
-    echo "SUBMIT $name: sbatch $job"
-
-    $DRY || sbatch "$job"
+    if $DRY; then
+        echo "DRY RUN $name: sbatch $job"
+    else
+        echo "SUBMIT $name: sbatch $job"
+        sbatch "$job"
+    fi
 
     submitted=$((submitted + 1))
 
 done
 
-echo "Submitted: $submitted"
+if $DRY; then
+    echo "Planned: $submitted"
+else
+    echo "Submitted: $submitted"
+fi
 echo "Skipped: $skipped"
 '''
+
+
+def benchmark_run_name(selected: dict) -> str:
+    """Give a selected refit a readable name retaining its complete job identity."""
+    source_slug = selected["job_slug"]
+    parts = source_slug.split("__")
+    if len(parts) != 5:
+        raise ConfigError(f"Invalid benchmark job slug: {source_slug!r}")
+    target, model, view, feature_set, missing_policy = parts
+    expected = {
+        "target": target,
+        "model": model,
+        "feature_view": view,
+        "feature_set": feature_set,
+        "missing_data_policy": missing_policy,
+    }
+    for field, value in expected.items():
+        if selected.get(field) != value:
+            raise ConfigError(f"{source_slug}: {field} does not match the job slug")
+    display_model = "calibrated_catboost" if model == "catboost_calibrated" else model
+    name = "__".join((display_model, target, view, feature_set, missing_policy))
+    if not NAME_RE.fullmatch(name):
+        raise ConfigError(f"Invalid benchmark run name: {name!r}")
+    return name
+
+
+def benchmark_training_jobs(runs: dict, cfg: dict) -> list[dict]:
+    """Keep direct endpoints and expand each configured gate/endpoint product.
+
+    Gate selections are trained as part of staged endpoint jobs. They are not
+    standalone clinical outputs for etiology or resistance, so do not generate
+    full-refit gate-only jobs for those configured staged pairs.
+    """
+    jobs = []
+    gate_targets_by_scope = {
+        (pair["scope"], pair["gate_target"])
+        for pair in cfg.get("benchmark_staged_pairs", [])
+    }
+    for stage, selected in runs.items():
+        scope = selected.get("scope", BENCHMARK_STAGES.get(stage))
+        if (scope, selected.get("target")) in gate_targets_by_scope:
+            continue
+        jobs.append({"stage": stage, "scope": scope, "selected": selected,
+                     "name": benchmark_run_name(selected), "mode": "direct"})
+    for pair in cfg.get("benchmark_staged_pairs", []):
+        if pair["scope"] not in {"etiology", "resistance"}:
+            raise ConfigError(f"Invalid staged benchmark scope: {pair['scope']!r}")
+        gate_choices = [(key, run) for key, run in runs.items()
+                        if run["target"] == pair["gate_target"]]
+        endpoint_choices = [(key, run) for key, run in runs.items()
+                            if run["target"] == pair["target"]]
+        if not gate_choices or not endpoint_choices:
+            raise ConfigError(f"Missing benchmark selections for staged pair: {pair}")
+        if any(run.get("task_type", "binary") != "binary" for _, run in gate_choices):
+            raise ConfigError(f"Gate must be binary: {pair['gate_target']}")
+        for gate_stage, gate in gate_choices:
+            for stage, selected in endpoint_choices:
+                identity = gate["job_slug"] + "|" + selected["job_slug"]
+                digest = hashlib.sha256(identity.encode()).hexdigest()[:12]
+                name = (f"staged__{pair['gate_target']}__{pair['target']}"
+                        f"__s1top{gate['selection_rank']}__s2top{selected['selection_rank']}__{digest}")
+                base_job = {"stage": stage, "scope": pair["scope"], "selected": selected,
+                            "gate_stage": gate_stage, "gate": gate, "name": name,
+                            "negative_label": pair["negative_label"], "mode": "staged"}
+                jobs.append(base_job)
+
+                # Keep the benchmark-selected operating point and add a
+                # threshold variant targeting 0.80 recall for the endpoint.
+                # The CLI selects this threshold from OOF probabilities.
+                recall_option = (
+                    "--l2-etiology-min-recall"
+                    if pair["scope"] == "etiology"
+                    else "--l3-cef-min-recall"
+                )
+                jobs.append({**base_job, "name": f"{name}__recall080",
+                             "recall_target": 0.80, "recall_option": recall_option})
+    names = [(job["scope"], job["name"]) for job in jobs]
+    if len(names) != len(set(names)):
+        raise ConfigError("Duplicate benchmark training jobs")
+    return jobs
+
+
+def generate_benchmark(
+    a: argparse.Namespace,
+    cfg: dict,
+    root: Path,
+    bind: Path,
+    mnt: Path,
+) -> dict[str, list[dict]]:
+    """Scaffold the exact jobs exported by benchmark step _07.
+
+    All endpoints use full training with fresh benchmark pipelines.
+    The original host path is bound as well as /mnt because the exported YAML
+    pins absolute source-config and data paths for provenance.
+    """
+    manifest_path = a.benchmark_runs.resolve()
+    manifest = load_mapping(manifest_path)
+    if manifest.get("version") != 1 or manifest.get("training_mode") not in {"benchmark_full_refit", "benchmark_modelling"}:
+        raise ConfigError(f"Not a benchmark training manifest: {manifest_path}")
+    runs = manifest.get("runs")
+    if not isinstance(runs, dict):
+        raise ConfigError("Benchmark manifest must contain a runs mapping")
+    for stage, run in runs.items():
+        scope = run.get("scope", BENCHMARK_STAGES.get(stage))
+        if scope not in SCOPES:
+            raise ConfigError(f"Unknown scope for benchmark stage {stage!r}: {scope!r}")
+
+    training_jobs = benchmark_training_jobs(runs, cfg)
+
+    source_config = Path(manifest["benchmark_config"])
+    if not source_config.is_absolute():
+        source_config = manifest_path.parent / source_config
+    source_config = source_config.resolve()
+    checksum = hashlib.sha256(source_config.read_bytes()).hexdigest()
+    if checksum != manifest["benchmark_config_sha256"]:
+        raise ConfigError("Benchmark YAML changed since _07; regenerate benchmark_model_runs.yml")
+    benchmark_cfg = load_mapping(source_config)
+    raw_input = Path(benchmark_cfg["data"]["path"])
+    input_host = (raw_input if raw_input.is_absolute() else source_config.parent / raw_input).resolve()
+    if not input_host.is_file():
+        raise ConfigError(f"Benchmark input data not found: {input_host}")
+    if a.input_data and a.input_data.resolve() != input_host:
+        raise ConfigError("--input-data cannot override the benchmark's pinned data source")
+    for source_path in (manifest_path, source_config, input_host):
+        mounted(source_path, bind, mnt)
+
+    paths = cfg["paths"]
+    defaults = cfg["defaults"]
+    scope_config = cfg["scopes"]
+    image_host = (bind / paths["singularity_image"]).resolve()
+    workdir_mounted = mounted(bind / paths["working_directory"], bind, mnt)
+    total = 0
+    chosen = SCOPES if a.scope == "all" else (a.scope,)
+    jobs_by_scope = {}
+
+    for scope in chosen:
+        d = root / scope_config[scope]["directory"]
+        jobs = []
+        generated = []
+        for training_job in training_jobs:
+            stage = training_job["stage"]
+            if training_job["scope"] != scope:
+                continue
+            selected = runs[stage]
+            if not isinstance(selected, dict) or not selected.get("job_slug"):
+                raise ConfigError(f"Invalid benchmark stage {stage!r}")
+            name = training_job["name"]
+            output = f"01-{name}__training"
+            rel = Path("jobs") / f"{name}.sbatch"
+            # Same training budget and scheduler resources as custom sepsis runs.
+            backend = {"catboost": "catb", "random_forest": "rf", "lightgbm": "lgbm", "xgboost": "xgb"}.get(
+                selected["model"].removesuffix("_calibrated").removesuffix("_qcut_only"), defaults["model_type"])
+            r = merge(defaults, {"name": name, "study_prefix": name, "model_type": backend})
+            storage = f"sqlite:///{mounted(d / 'optuna_studies' / (output + '.db'), bind, mnt)}?timeout=120"
+            command_line = command("sepsis", r, mounted(input_host, bind, mnt),
+                                   mounted(d / output, bind, mnt), storage)
+            command_line += ["--benchmark-runs", str(mounted(manifest_path, bind, mnt)),
+                             "--benchmark-stage", stage, "--benchmark-training"]
+            if training_job["mode"] == "staged":
+                command_line += ["--benchmark-gate-stage", training_job["gate_stage"],
+                                 "--benchmark-gate-negative-label", str(training_job["negative_label"]),
+                                 "--benchmark-stage2-cohort",
+                                 "oof_gate_positive" if scope == "etiology" else "true_gate_positive"]
+                if training_job.get("recall_target") is not None:
+                    command_line += [training_job["recall_option"],
+                                     str(training_job["recall_target"])]
+            jobs.append({"name": name, "sbatch": str(rel), "output": output})
+            generated.append({
+                "name": name,
+                "stage": stage,
+                "mode": training_job["mode"],
+                "gate_stage": training_job.get("gate_stage"),
+                "gate_source_job_slug": training_job.get("gate", {}).get("job_slug"),
+                "gate_configuration": training_job.get("gate"),
+                "endpoint_configuration": selected,
+                "cv_splits": r["cv_splits"],
+                "source_job_slug": selected["job_slug"],
+                "target": selected["target"],
+                "model": selected["model"],
+                "stage2_recall_target": training_job.get("recall_target"),
+                "stage2_recall_option": training_job.get("recall_option"),
+                "output_dir": output,
+                "sbatch": str(rel),
+                "command": command_line,
+            })
+            if not a.validate_only:
+                for folder in (d / "logs", d / "jobs", d / "optuna_studies"):
+                    folder.mkdir(parents=True, exist_ok=True)
+                job_file = d / rel
+                write(
+                    job_file,
+                    sbatch(scope, r, command_line, bind, mnt, image_host,
+                           workdir_mounted, bind_original=True),
+                    a.overwrite_generated,
+                )
+                executable(job_file)
+
+        jobs_by_scope[scope] = jobs
+        if a.validate_only:
+            print(f"VALID benchmark {scope}: {len(jobs)} run(s)")
+        else:
+            write(
+                d / "benchmark_generated_runs.json",
+                json.dumps({
+                    "source": "benchmark_modelling",
+                    "scope": scope,
+                    "benchmark_manifest": str(manifest_path),
+                    "benchmark_config_sha256": checksum,
+                    "input_data": str(input_host),
+                    "runs": generated,
+                }, indent=2) + "\n",
+                a.overwrite_generated,
+            )
+            print(f"GENERATED benchmark {scope}: {len(jobs)} run(s) in {d}")
+        total += len(jobs)
+    print(f"Complete: {total} benchmark training run(s)")
+    return jobs_by_scope
 
 
 def main() -> int:
 
     a = parse_args()
 
-    cfg = json.loads(
-        a.config.resolve().read_text()
-    )
+    cfg = load_mapping(a.config)
 
     paths = cfg["paths"]
     defaults = cfg["defaults"]
@@ -634,6 +891,17 @@ def main() -> int:
     mnt = Path(
         paths["mount_path"]
     )
+
+    benchmark_jobs = {}
+    if a.source in {"benchmark", "both"}:
+        benchmark_jobs = generate_benchmark(a, cfg, root, bind, mnt)
+        if a.source == "benchmark":
+            if not a.validate_only:
+                for scope, jobs in benchmark_jobs.items():
+                    path = root / scopes[scope]["directory"] / "_01_run_models.sh"
+                    write(path, launcher(jobs), a.overwrite_generated)
+                    executable(path)
+            return 0
 
     input_host = (
         a.input_data
@@ -913,13 +1181,18 @@ def main() -> int:
                 f"No enabled runs for {scope}"
             )
 
+        combined_jobs = benchmark_jobs.get(scope, []) + jobs
+        names = [job["name"] for job in combined_jobs]
+        if len(names) != len(set(names)):
+            raise ConfigError(f"{scope}: custom and benchmark run names collide")
+
         if a.validate_only:
             print(
                 f"VALID {scope}: "
-                f"{len(jobs)} run(s)"
+                f"{len(combined_jobs)} run(s)"
             )
 
-            total += len(jobs)
+            total += len(combined_jobs)
 
             continue
 
@@ -962,7 +1235,8 @@ def main() -> int:
             # Make the parent directory of the `mepram` package importable.
             export PYTHONPATH={q(mepram_pythonpath)}:${{PYTHONPATH:-}}
 
-            python3 -m mepram.modelling.plot_results --run-dir "$D"
+            MEPRAM_PYTHON="${{MEPRAM_PYTHON:-/data/ucct/bi/pipelines/micromamba/envs/mepram-modelling/bin/python}}"
+            "$MEPRAM_PYTHON" -m mepram.modelling.plot_results --run-dir "$D"
             """
         )
 
@@ -976,12 +1250,13 @@ def main() -> int:
             # Make the parent directory of the `mepram` package importable.
             export PYTHONPATH={q(mepram_pythonpath)}:${{PYTHONPATH:-}}
 
-            python3 -m mepram.modelling.report_results "$D" "$D/README.md"
+            MEPRAM_PYTHON="${{MEPRAM_PYTHON:-/data/ucct/bi/pipelines/micromamba/envs/mepram-modelling/bin/python}}"
+            "$MEPRAM_PYTHON" -m mepram.modelling.report_results "$D" "$D/README.md"
             """
         )
 
         files = {
-            "_01_run_models.sh": launcher(jobs),
+            "_01_run_models.sh": launcher(combined_jobs),
             "_02_plots.sh": plot_script,
             "_03_report.sh": report_script,
         }
@@ -1014,10 +1289,10 @@ def main() -> int:
 
         print(
             f"GENERATED {scope}: "
-            f"{len(jobs)} run(s) in {d}"
+            f"{len(combined_jobs)} run(s) in {d}"
         )
 
-        total += len(jobs)
+        total += len(combined_jobs)
 
     print(
         f"Complete: {total} enabled run(s)"
@@ -1037,6 +1312,7 @@ if __name__ == "__main__":
         KeyError,
         ValueError,
         json.JSONDecodeError,
+        yaml.YAMLError,
         OSError,
     ) as e:
 

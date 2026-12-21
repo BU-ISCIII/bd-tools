@@ -28,6 +28,9 @@ def extract_tree_estimator(model):
     else:
         calibrated = model
 
+    if hasattr(calibrated, "estimators_"):
+        return calibrated
+
     if hasattr(calibrated, "estimator"):
         return calibrated.estimator
 

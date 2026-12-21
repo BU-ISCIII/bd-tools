@@ -1,0 +1,616 @@
+version: 1
+training_mode: benchmark_modelling
+selection_metric: validation_average_precision (binary), validation_average_precision_ovr_macro
+  (multiclass)
+top_n_per_target: 3
+benchmark_config: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/DOC/bd-tools/mepram/preprocess/config/ml_benchmark.yml
+benchmark_config_sha256: 3e14915ede1b049a695f71c75cb095eedfe1eea8b3f7c3d6c01a3adde4305958
+source_results: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/reports/selected_models.csv
+source_results_sha256: eb9e28d12e0fa25294f4a1894a1aad246fc4e4ffa15ea375e5f596fbf6797b70
+notes:
+- Only validation scores rank configurations; test evaluation is not required.
+- Selected target contracts support direct training and configured staged Cartesian
+  combinations with fresh pipelines and Optuna.
+- Feature selection is fitted on training folds; benchmark fitted artifacts are not
+  loaded.
+runs:
+  infected_yes_no:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: infected_yes_no
+    task_type: binary
+    selection_rank: 1
+    job_slug: infected_yes_no__xgboost__all_views__all_features__native_numeric_missing_drop50
+    model: xgboost
+    feature_policy: tree_default
+    feature_view: all_views
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.6842045265460788
+    validation_average_precision: 0.6842045265460788
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/infected_yes_no__xgboost__all_views__all_features__native_numeric_missing_drop50/summary.json
+  infected_yes_no_top2:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: infected_yes_no
+    task_type: binary
+    selection_rank: 2
+    job_slug: infected_yes_no__xgboost__all_views__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: xgboost
+    feature_policy: tree_default
+    feature_view: all_views
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.6842045265460788
+    validation_average_precision: 0.6842045265460788
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/infected_yes_no__xgboost__all_views__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  infected_yes_no_top3:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: infected_yes_no
+    task_type: binary
+    selection_rank: 3
+    job_slug: infected_yes_no__random_forest__binary_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: binary_vitals
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.6829107113439522
+    validation_average_precision: 0.6829107113439522
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/infected_yes_no__random_forest__binary_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  infected_yes_no_wother_cultures:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: infected_yes_no_wother_cultures
+    task_type: binary
+    selection_rank: 1
+    job_slug: infected_yes_no_wother_cultures__random_forest__binary_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: binary_vitals
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.8212747425148004
+    validation_average_precision: 0.8212747425148004
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/infected_yes_no_wother_cultures__random_forest__binary_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  infected_yes_no_wother_cultures_top2:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: infected_yes_no_wother_cultures
+    task_type: binary
+    selection_rank: 2
+    job_slug: infected_yes_no_wother_cultures__random_forest__binary_vitals__all_features__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: binary_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.8200954260586752
+    validation_average_precision: 0.8200954260586752
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/infected_yes_no_wother_cultures__random_forest__binary_vitals__all_features__native_numeric_missing_drop50/summary.json
+  infected_yes_no_wother_cultures_top3:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: infected_yes_no_wother_cultures
+    task_type: binary
+    selection_rank: 3
+    job_slug: infected_yes_no_wother_cultures__random_forest__all_views__all_features__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: all_views
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.8195911008184917
+    validation_average_precision: 0.8195911008184917
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/infected_yes_no_wother_cultures__random_forest__all_views__all_features__native_numeric_missing_drop50/summary.json
+  resistente_cefalosporina:
+    training_workflow: modelling
+    scope: resistance
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resistente_cefalosporina
+    task_type: binary
+    selection_rank: 1
+    job_slug: resistente_cefalosporina__catboost_calibrated__all_views__all_features__knn10_drop50
+    model: catboost_calibrated
+    feature_policy: catboost_calibrated
+    feature_view: all_views
+    feature_set: all_features
+    missing_data_policy: knn10_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.2746293025614634
+    validation_average_precision: 0.2746293025614634
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resistente_cefalosporina__catboost_calibrated__all_views__all_features__knn10_drop50/summary.json
+  resistente_cefalosporina_top2:
+    training_workflow: modelling
+    scope: resistance
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resistente_cefalosporina
+    task_type: binary
+    selection_rank: 2
+    job_slug: resistente_cefalosporina__catboost_calibrated__all_views__shap_rfecv_uncapped__knn10_drop50
+    model: catboost_calibrated
+    feature_policy: catboost_calibrated
+    feature_view: all_views
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: knn10_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.2746293025614634
+    validation_average_precision: 0.2746293025614634
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resistente_cefalosporina__catboost_calibrated__all_views__shap_rfecv_uncapped__knn10_drop50/summary.json
+  resistente_cefalosporina_top3:
+    training_workflow: modelling
+    scope: resistance
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resistente_cefalosporina
+    task_type: binary
+    selection_rank: 3
+    job_slug: resistente_cefalosporina__catboost_calibrated__binary_vitals__all_features__knn10_drop50
+    model: catboost_calibrated
+    feature_policy: catboost_calibrated
+    feature_view: binary_vitals
+    feature_set: all_features
+    missing_data_policy: knn10_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.2745824881597377
+    validation_average_precision: 0.2745824881597377
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resistente_cefalosporina__catboost_calibrated__binary_vitals__all_features__knn10_drop50/summary.json
+  resultado_hemo:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo
+    task_type: multiclass
+    selection_rank: 1
+    job_slug: resultado_hemo__random_forest__categorical_vitals__all_features__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: categorical_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision_ovr_macro
+    selection_score: 0.2004861160766083
+    validation_average_precision_ovr_macro: 0.2004861160766083
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo__random_forest__categorical_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_hemo_top2:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo
+    task_type: multiclass
+    selection_rank: 2
+    job_slug: resultado_hemo__random_forest__categorical_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: categorical_vitals
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision_ovr_macro
+    selection_score: 0.2004861160766083
+    validation_average_precision_ovr_macro: 0.2004861160766083
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo__random_forest__categorical_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  resultado_hemo_top3:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo
+    task_type: multiclass
+    selection_rank: 3
+    job_slug: resultado_hemo__random_forest__raw_vitals__all_features__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: raw_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision_ovr_macro
+    selection_score: 0.1995262074765012
+    validation_average_precision_ovr_macro: 0.1995262074765012
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo__random_forest__raw_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_hemo_gnball_binary:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo_gnball_binary
+    task_type: binary
+    selection_rank: 1
+    job_slug: resultado_hemo_gnball_binary__catboost__categorical_vitals__all_features__native_numeric_missing_drop50
+    model: catboost
+    feature_policy: catboost_default
+    feature_view: categorical_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.646275803063588
+    validation_average_precision: 0.646275803063588
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo_gnball_binary__catboost__categorical_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_hemo_gnball_binary_top2:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo_gnball_binary
+    task_type: binary
+    selection_rank: 2
+    job_slug: resultado_hemo_gnball_binary__catboost__categorical_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: catboost
+    feature_policy: catboost_default
+    feature_view: categorical_vitals
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.646275803063588
+    validation_average_precision: 0.646275803063588
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo_gnball_binary__catboost__categorical_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  resultado_hemo_gnball_binary_top3:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo_gnball_binary
+    task_type: binary
+    selection_rank: 3
+    job_slug: resultado_hemo_gnball_binary__catboost_calibrated__raw_vitals__all_features__native_numeric_missing_drop50
+    model: catboost_calibrated
+    feature_policy: catboost_calibrated
+    feature_view: raw_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.6448133219084639
+    validation_average_precision: 0.6448133219084639
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo_gnball_binary__catboost_calibrated__raw_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_hemo_gnbselected_binary:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo_gnbselected_binary
+    task_type: binary
+    selection_rank: 1
+    job_slug: resultado_hemo_gnbselected_binary__catboost_calibrated__all_views__all_features__native_numeric_missing_drop50
+    model: catboost_calibrated
+    feature_policy: catboost_calibrated
+    feature_view: all_views
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.6504364184646073
+    validation_average_precision: 0.6504364184646073
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo_gnbselected_binary__catboost_calibrated__all_views__all_features__native_numeric_missing_drop50/summary.json
+  resultado_hemo_gnbselected_binary_top2:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo_gnbselected_binary
+    task_type: binary
+    selection_rank: 2
+    job_slug: resultado_hemo_gnbselected_binary__catboost_calibrated__all_views__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: catboost_calibrated
+    feature_policy: catboost_calibrated
+    feature_view: all_views
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.6504364184646073
+    validation_average_precision: 0.6504364184646073
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo_gnbselected_binary__catboost_calibrated__all_views__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  resultado_hemo_gnbselected_binary_top3:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo_gnbselected_binary
+    task_type: binary
+    selection_rank: 3
+    job_slug: resultado_hemo_gnbselected_binary__catboost__raw_vitals__all_features__native_numeric_missing_drop50
+    model: catboost
+    feature_policy: catboost_default
+    feature_view: raw_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.6484068589206773
+    validation_average_precision: 0.6484068589206773
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo_gnbselected_binary__catboost__raw_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_hemo_grouped:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo_grouped
+    task_type: multiclass
+    selection_rank: 1
+    job_slug: resultado_hemo_grouped__random_forest__raw_vitals__all_features__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: raw_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision_ovr_macro
+    selection_score: 0.5571744359697062
+    validation_average_precision_ovr_macro: 0.5571744359697062
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo_grouped__random_forest__raw_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_hemo_grouped_top2:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo_grouped
+    task_type: multiclass
+    selection_rank: 2
+    job_slug: resultado_hemo_grouped__random_forest__raw_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: raw_vitals
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision_ovr_macro
+    selection_score: 0.5571744359697062
+    validation_average_precision_ovr_macro: 0.5571744359697062
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo_grouped__random_forest__raw_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  resultado_hemo_grouped_top3:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_hemo_grouped
+    task_type: multiclass
+    selection_rank: 3
+    job_slug: resultado_hemo_grouped__random_forest__categorical_vitals__all_features__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: categorical_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision_ovr_macro
+    selection_score: 0.5558085473449913
+    validation_average_precision_ovr_macro: 0.5558085473449913
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_hemo_grouped__random_forest__categorical_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_inf_gnball_binary:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_inf_gnball_binary
+    task_type: binary
+    selection_rank: 1
+    job_slug: resultado_inf_gnball_binary__catboost__raw_vitals__all_features__native_numeric_missing_drop50
+    model: catboost
+    feature_policy: catboost_default
+    feature_view: raw_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.7561496005561964
+    validation_average_precision: 0.7561496005561964
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_inf_gnball_binary__catboost__raw_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_inf_gnball_binary_top2:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_inf_gnball_binary
+    task_type: binary
+    selection_rank: 2
+    job_slug: resultado_inf_gnball_binary__catboost__raw_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: catboost
+    feature_policy: catboost_default
+    feature_view: raw_vitals
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.7561496005561964
+    validation_average_precision: 0.7561496005561964
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_inf_gnball_binary__catboost__raw_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  resultado_inf_gnball_binary_top3:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_inf_gnball_binary
+    task_type: binary
+    selection_rank: 3
+    job_slug: resultado_inf_gnball_binary__random_forest__binary_vitals__all_features__native_numeric_missing_drop50
+    model: random_forest
+    feature_policy: tree_default
+    feature_view: binary_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.7536285481807864
+    validation_average_precision: 0.7536285481807864
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_inf_gnball_binary__random_forest__binary_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_inf_gnbselected_binary:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_inf_gnbselected_binary
+    task_type: binary
+    selection_rank: 1
+    job_slug: resultado_inf_gnbselected_binary__catboost_calibrated__binary_vitals__all_features__native_numeric_missing_drop50
+    model: catboost_calibrated
+    feature_policy: catboost_calibrated
+    feature_view: binary_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.7516670256441548
+    validation_average_precision: 0.7516670256441548
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_inf_gnbselected_binary__catboost_calibrated__binary_vitals__all_features__native_numeric_missing_drop50/summary.json
+  resultado_inf_gnbselected_binary_top2:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_inf_gnbselected_binary
+    task_type: binary
+    selection_rank: 2
+    job_slug: resultado_inf_gnbselected_binary__catboost_calibrated__binary_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: catboost_calibrated
+    feature_policy: catboost_calibrated
+    feature_view: binary_vitals
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.7516670256441548
+    validation_average_precision: 0.7516670256441548
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_inf_gnbselected_binary__catboost_calibrated__binary_vitals__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  resultado_inf_gnbselected_binary_top3:
+    training_workflow: modelling
+    scope: etiology
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: resultado_inf_gnbselected_binary
+    task_type: binary
+    selection_rank: 3
+    job_slug: resultado_inf_gnbselected_binary__catboost_calibrated__raw_vitals__all_features__native_numeric_missing_drop50
+    model: catboost_calibrated
+    feature_policy: catboost_calibrated
+    feature_view: raw_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.7491645608885195
+    validation_average_precision: 0.7491645608885195
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/resultado_inf_gnbselected_binary__catboost_calibrated__raw_vitals__all_features__native_numeric_missing_drop50/summary.json
+  sepsis:
+    training_workflow: modelling
+    scope: sepsis
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: sepsis
+    task_type: binary
+    selection_rank: 1
+    job_slug: sepsis__catboost__all_views__all_features__native_numeric_missing_drop50
+    model: catboost
+    feature_policy: catboost_default
+    feature_view: all_views
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.9471998864688232
+    validation_average_precision: 0.9471998864688232
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/sepsis__catboost__all_views__all_features__native_numeric_missing_drop50/summary.json
+  sepsis_top2:
+    training_workflow: modelling
+    scope: sepsis
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: sepsis
+    task_type: binary
+    selection_rank: 2
+    job_slug: sepsis__catboost__all_views__shap_rfecv_uncapped__native_numeric_missing_drop50
+    model: catboost
+    feature_policy: catboost_default
+    feature_view: all_views
+    feature_set: shap_rfecv_uncapped
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.9471998864688232
+    validation_average_precision: 0.9471998864688232
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/sepsis__catboost__all_views__shap_rfecv_uncapped__native_numeric_missing_drop50/summary.json
+  sepsis_top3:
+    training_workflow: modelling
+    scope: sepsis
+    training_overrides:
+      feature_selection: shap_rfecv
+      min_features_to_select: 1
+    target: sepsis
+    task_type: binary
+    selection_rank: 3
+    job_slug: sepsis__catboost__binary_vitals__all_features__native_numeric_missing_drop50
+    model: catboost
+    feature_policy: catboost_default
+    feature_view: binary_vitals
+    feature_set: all_features
+    missing_data_policy: native_numeric_missing_drop50
+    model_params: {}
+    selection_metric: validation_average_precision
+    selection_score: 0.9463836168734564
+    validation_average_precision: 0.9463836168734564
+    source_summary: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50/jobs/sepsis__catboost__binary_vitals__all_features__native_numeric_missing_drop50/summary.json

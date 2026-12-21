@@ -33,7 +33,11 @@ For every readable prediction target:
 
 Only the requested evaluation plots are produced:
 confusion matrices, ROC curves, precision-recall curves, and
-per-category Precision/Recall/F1 plots.
+per-category Precision/Recall/F1 plots. Binary prediction files also produce
+a positive-class probability density plot with the saved decision threshold,
+except for the final cascade. Stage 1 and stage 2 retain component-specific
+folders; final-cascade figures are written at the run-level plots directory
+because they are the end-to-end endpoint result, not a third modelling stage.
 
 Class-count plots, merged staged plots and redundant overall/stage-comparison
 barplots are intentionally not generated. Available processing diagnostics,
@@ -82,6 +86,9 @@ plt.rcParams.update({
     "xtick.major.width": 0.7,
     "ytick.major.width": 0.7,
     "savefig.bbox": "tight",
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+    "axes.titleweight": "semibold",
 })
 
 # Blue is deliberately used for ROC/PR curves, as requested.
@@ -132,10 +139,15 @@ def parse_args() -> argparse.Namespace:
         "--format",
         dest="fmt",
         choices=("png", "pdf", "both"),
-        default="png",
-        help="Output format. Default: png.",
+        default="both",
+        help="Output format. Default: both (300-dpi PNG and vector PDF).",
     )
-    return parser.parse_args()
+    parser.add_argument('--top-n', type=int, default=25, help='Number of fitted features to plot (default: 25).')
+    parser.add_argument('--prepare-artifacts', action='store_true', help='Explicitly backfill missing model artifacts; requires the training runtime. Default plotting only reads saved tables.')
+    args = parser.parse_args()
+    if args.dpi < 1 or args.top_n < 1:
+        parser.error('--dpi and --top-n must be positive')
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +229,19 @@ def _target_kind(stage_key: str, prediction_path: Path, run_dir: Path) -> str:
             return "resistance_gate"
         return "cef_resistance"
 
+    # Target metadata wins over parent names (a resistance run also contains a gate).
+    summary = _load_json(prediction_path.parent / 'summary.json')
+    if stage_key == 'cascade':
+        summary = _load_json(run_dir / 'aggregate_summary.json').get('stage2', {})
+    target = str(summary.get('target', '')).lower()
+    if target == 'sepsis':
+        return 'sepsis'
+    if target.startswith('infected_') or stage_key.startswith('stage1/'):
+        return 'culture_gate'
+    if 'resistente' in target:
+        return 'cef_resistance'
+    if 'gnb' in target:
+        return 'gnb'
     # Direct models: infer the target from the scope/run name and filenames.
     combined = " ".join([
         _scope_name(run_dir),
@@ -290,9 +315,10 @@ def _labels_from_classes(
     if not class_names:
         return _canonicalise_array(target_kind, values)
 
+    display_names = _display_class_names(target_kind, class_names)
     normalised_classes = {
-        _normalise_raw_label(class_name): class_name
-        for class_name in class_names
+        _normalise_raw_label(class_name): display_name
+        for class_name, display_name in zip(class_names, display_names)
     }
 
     mapped: list[str] = []
@@ -309,7 +335,7 @@ def _labels_from_classes(
             numeric = float(value)
             index = int(numeric)
             if numeric == index and 0 <= index < len(class_names):
-                mapped.append(class_names[index])
+                mapped.append(display_names[index])
                 continue
         except (TypeError, ValueError):
             pass
@@ -393,6 +419,11 @@ def _canonicalise_array(target_kind: str, values: np.ndarray) -> np.ndarray:
     )
 
 
+def _display_class_names(target_kind: str, classes: list[str]) -> list[str]:
+    """Return class labels as they should appear in plots."""
+    return [str(_canonical_label(target_kind, value)) for value in classes]
+
+
 # ---------------------------------------------------------------------------
 # Stage discovery
 # ---------------------------------------------------------------------------
@@ -418,6 +449,12 @@ def discover_stage_results(run_dir: Path) -> dict[str, dict[str, Any]]:
     """
     results: dict[str, dict[str, Any]] = {}
 
+    # Current benchmark-training exports store stage metadata at the run root
+    # and holdout predictions under stage{1,2}/target_<name>/.  Treat the
+    # aggregate report as metadata too, while the per-target summaries remain
+    # authoritative for class order and thresholds.
+    aggregate = _load_json(run_dir / "aggregate_summary.json")
+
     if (run_dir / "summary.json").is_file() or _prediction_files(run_dir):
         results["direct"] = {
             "directory": run_dir,
@@ -439,6 +476,22 @@ def discover_stage_results(run_dir: Path) -> dict[str, dict[str, Any]]:
                 "summary": summary,
             }
 
+    for stage_dir in sorted(run_dir.glob("target_*")) + sorted(run_dir.glob("stage*/target_*")):
+        if (stage_dir / "summary.json").is_file():
+            results[str(stage_dir.relative_to(run_dir))] = {
+                "directory": stage_dir, "summary": _load_json(stage_dir / "summary.json")}
+
+    # Direct benchmark runs may have only a run-level summary and a target
+    # artifact directory. Expose the run metadata as a direct result without
+    # masking the more specific target summaries above.
+    if not results and aggregate and aggregate.get("mode") != "staged":
+        target = next((key for key in aggregate if isinstance(aggregate[key], dict)
+                       and aggregate[key].get("target")), None)
+        if target:
+            results["direct"] = {"directory": run_dir, "summary": aggregate[target]}
+    if (run_dir / "cascade_predictions.csv").is_file():
+        aggregate = _load_json(run_dir / "aggregate_summary.json")
+        results["cascade"] = {"directory": run_dir, "summary": aggregate.get("stage2", {})}
     return results
 
 
@@ -448,13 +501,17 @@ def discover_run_directories(root: Path) -> list[Path]:
     if not root.is_dir():
         return []
 
-    if root.name.startswith("01-"):
+    if discover_stage_results(root):
         return [root]
-
-    return sorted(
-        p for p in root.iterdir()
-        if p.is_dir() and p.name.startswith("01-")
-    )
+    # Accept scope folders and a complete training tree without relying on run names.
+    runs = []
+    for child in sorted(root.iterdir()):
+        if child.is_dir() and not child.is_symlink() and child.name not in {'plots', 'processing', 'shap', 'releases', 'source', '__pycache__'}:
+            if discover_stage_results(child):
+                runs.append(child)
+            elif any(child.glob('*/aggregate_summary.json')):
+                runs.extend(discover_run_directories(child))
+    return runs
 
 
 # ---------------------------------------------------------------------------
@@ -914,7 +971,7 @@ def _curve_data(
         # The modelling convention uses the second exported class as the
         # positive class. Preserve its biological label in the plots.
         positive_label = (
-            str(classes[1])
+            _display_class_names(target_kind, classes)[1]
             if len(classes) >= 2
             else TARGET_LABELS[target_kind][1]
         )
@@ -949,6 +1006,107 @@ def _curve_data(
     return None
 
 
+def _saved_threshold(
+    summary: dict[str, Any],
+    target_kind: str,
+    prediction_path: Path,
+) -> float | None:
+    """Get the threshold matching a prediction file, including legacy gates."""
+    stem = prediction_path.stem.lower()
+    nested_keys: tuple[str, ...] = ()
+    if target_kind in {"culture_gate", "resistance_gate"} or "gate" in stem:
+        nested_keys = ("stage1_gate", "resistance_gate", "gate", "stage1")
+    elif "subtype" in stem or "stage2" in stem:
+        nested_keys = ("stage2_subtype", "subtype", "stage2")
+
+    for key in nested_keys:
+        value = summary.get(key)
+        if isinstance(value, dict) and value.get("threshold") is not None:
+            try:
+                return float(value["threshold"])
+            except (TypeError, ValueError):
+                pass
+
+    value = summary.get("threshold")
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _plot_probability_density(
+    target_kind: str,
+    target_title: str,
+    y_true_raw: np.ndarray,
+    scores: np.ndarray | None,
+    classes: list[str],
+    summary: dict[str, Any],
+    prediction_path: Path,
+    output_dir: Path,
+    dpi: int,
+    fmt: str,
+) -> list[str]:
+    """Plot positive-class probability distributions split by observed class."""
+    if scores is None or len(classes) != 2:
+        return []
+    positive_score = _positive_score(scores, classes)
+    if positive_score is None or len(positive_score) != len(y_true_raw):
+        return []
+    if not np.isfinite(positive_score).all():
+        return []
+
+    display_classes = _display_class_names(target_kind, classes)
+    truth = _labels_from_classes(target_kind, y_true_raw, classes)
+    threshold = _saved_threshold(summary, target_kind, prediction_path)
+    fig, ax = plt.subplots(figsize=(7.2, 5.2))
+    colors = ("#0072B2", "#D55E00")
+    plotted = 0
+    x_grid = np.linspace(0.0, 1.0, 400)
+
+    for index, label in enumerate(display_classes):
+        values = positive_score[truth == label]
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            continue
+        color = colors[index % len(colors)]
+        label_text = f"Observed {label} (n={len(values):,})"
+        density = None
+        if values.size >= 2 and np.ptp(values) > 1e-10:
+            try:
+                from scipy.stats import gaussian_kde
+                density = gaussian_kde(values)(x_grid)
+            except (ImportError, ValueError, np.linalg.LinAlgError):
+                density = None
+
+        if density is not None:
+            ax.plot(x_grid, density, color=color, linewidth=2, label=label_text)
+            ax.fill_between(x_grid, density, color=color, alpha=0.16)
+        else:
+            # Discrete or very small samples can make a KDE singular. A
+            # density-normalised step histogram keeps those runs plotable.
+            ax.hist(values, bins=np.linspace(0, 1, 21), density=True,
+                    histtype="step", linewidth=1.8, color=color,
+                    label=label_text)
+        plotted += 1
+
+    if plotted == 0:
+        plt.close(fig)
+        return []
+
+    positive_label = display_classes[1]
+    if threshold is not None and np.isfinite(threshold):
+        ax.axvline(threshold, color="#222222", linestyle="--", linewidth=1.6,
+                   label=f"Decision threshold = {threshold:.3f}")
+    ax.set(xlim=(0, 1), xlabel=f"Predicted probability: {positive_label}",
+           ylabel="Density", title=f"{target_title}\nProbability distribution by observed class")
+    ax.grid(alpha=0.16, linewidth=0.7)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(frameon=False, loc="best")
+    fig.tight_layout()
+    stem = f"{_safe_name(target_kind)}_{_safe_name(prediction_path.stem)}_probability_density"
+    return _save(fig, output_dir / "performance" / stem, dpi, fmt)
+
+
 def _make_confusion_matrix(
     target_kind: str,
     y_true_raw: np.ndarray,
@@ -957,9 +1115,10 @@ def _make_confusion_matrix(
 ) -> tuple[np.ndarray, list[str]]:
     y_true = _labels_from_classes(target_kind, y_true_raw, classes)
     y_pred = _labels_from_classes(target_kind, y_pred_raw, classes)
+    display_classes = _display_class_names(target_kind, classes)
 
     labels = list(dict.fromkeys([
-        *[str(value) for value in classes],
+        *display_classes,
         *pd.unique(y_true),
         *pd.unique(y_pred),
     ]))
@@ -983,7 +1142,9 @@ def _plot_confusion(
     )
 
     size = 5.4 if len(labels) <= 2 else max(5.4, 4.6 + 0.65 * len(labels))
-    fig, ax = plt.subplots(figsize=(size, size * 0.9))
+    # Reserve a dedicated right-hand panel for the overall and per-class
+    # metrics, following the benchmark report layout.
+    fig, ax = plt.subplots(figsize=(size + 3.1, size * 0.9))
 
     image = ax.imshow(cm, cmap=CMAP_CONFUSION)
     cbar = fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
@@ -1014,7 +1175,66 @@ def _plot_confusion(
             )
 
     ax.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout()
+
+    row_support = cm.sum(axis=1)
+    column_support = cm.sum(axis=0)
+    diagonal = np.diag(cm).astype(float)
+    precision = np.divide(
+        diagonal, column_support, out=np.zeros_like(diagonal), where=column_support != 0
+    )
+    recall = np.divide(
+        diagonal, row_support, out=np.zeros_like(diagonal), where=row_support != 0
+    )
+    f1 = np.divide(
+        2 * precision * recall,
+        precision + recall,
+        out=np.zeros_like(diagonal),
+        where=(precision + recall) != 0,
+    )
+    total = int(cm.sum())
+    accuracy = float(diagonal.sum() / total) if total else 0.0
+    macro_f1 = float(f1.mean()) if len(f1) else 0.0
+    weighted_f1 = float(np.average(f1, weights=row_support)) if total else 0.0
+    balanced_accuracy = float(recall.mean()) if len(recall) else 0.0
+
+    def metric(value: float) -> str:
+        return f"{value:.3f}"
+
+    metric_lines = [
+        "OVERALL",
+        f"N: {total:,}",
+        f"Accuracy: {metric(accuracy)}",
+        f"Balanced accuracy: {metric(balanced_accuracy)}",
+        f"Macro F1: {metric(macro_f1)}",
+        f"Weighted F1: {metric(weighted_f1)}",
+        "",
+        "PER CLASS",
+    ]
+    for label, p, r, score, support in zip(labels, precision, recall, f1, row_support):
+        metric_lines.extend([
+            str(label),
+            f"  Precision: {metric(p)}",
+            f"  Recall: {metric(r)}",
+            f"  F1: {metric(score)}   n={int(support):,}",
+        ])
+
+    fig.text(
+        0.70,
+        0.50,
+        "\n".join(metric_lines),
+        ha="left",
+        va="center",
+        fontsize=8.5,
+        linespacing=1.35,
+        family="DejaVu Sans Mono",
+        bbox={
+            "boxstyle": "round,pad=0.65",
+            "facecolor": "white",
+            "edgecolor": "#B0B0B0",
+            "linewidth": 0.8,
+        },
+    )
+    fig.subplots_adjust(left=0.12, right=0.66, top=0.86, bottom=0.14)
 
     return _save(
         fig,
@@ -1183,9 +1403,11 @@ def _plot_class_metrics(
     dpi: int,
     fmt: str,
 ) -> list[str]:
-    # The classification report already contains the model's biological class
-    # labels. Keep them verbatim, including every multiclass category.
-    classes = [str(value).strip() for value in report["class"].tolist()]
+    # Re-label report categories for display while preserving the report order.
+    classes = _display_class_names(
+        target_kind,
+        [str(value).strip() for value in report["class"].tolist()],
+    )
 
     # Remove duplicate class labels while preserving report order.
     keep = ~pd.Series(classes).duplicated()
@@ -1265,6 +1487,42 @@ def _plot_class_metrics(
         dpi,
         fmt,
     )
+
+
+def _class_metrics_from_summary(summary: dict[str, Any]) -> pd.DataFrame | None:
+    """Build per-class PRF rows from modern training summary metrics."""
+    metrics = summary.get("metrics", summary)
+    classes = _summary_class_names(summary)
+    if not isinstance(metrics, dict) or not classes:
+        return None
+    rows = []
+    for index, label in enumerate(classes):
+        values = [metrics.get(f"{metric}_class_{index}") for metric in ("precision", "recall", "f1")]
+        if not all(isinstance(value, (int, float)) for value in values):
+            continue
+        rows.append({"class": label, "precision": values[0], "recall": values[1],
+                     "f1": values[2], "support": metrics.get(f"support_class_{index}", np.nan)})
+    if not rows:
+        # Legacy staged reports expose a confusion matrix instead of per-class
+        # values. Derive the same metrics in the exported class order.
+        matrix = summary.get("confusion_matrix")
+        if matrix is None:
+            matrix = metrics.get("confusion_matrix")
+        try:
+            matrix = np.asarray(matrix, dtype=float)
+            if matrix.shape == (len(classes), len(classes)) and np.isfinite(matrix).all():
+                for index, label in enumerate(classes):
+                    tp = matrix[index, index]
+                    predicted = matrix[:, index].sum()
+                    actual = matrix[index, :].sum()
+                    precision = tp / predicted if predicted else 0.0
+                    recall = tp / actual if actual else 0.0
+                    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+                    rows.append({"class": label, "precision": precision, "recall": recall,
+                                 "f1": f1, "support": actual})
+        except (TypeError, ValueError):
+            pass
+    return pd.DataFrame(rows) if rows else None
 
 
 # ---------------------------------------------------------------------------
@@ -1497,12 +1755,12 @@ def _plot_shap_importance(csv_path: Path, out_path: Path, dpi: int, fmt: str, to
     return _save(fig, out_path, dpi, fmt)
 
 
-def _plot_shap_beeswarm(npz_path: Path, X_csv: Path, out_path: Path, dpi: int, fmt: str, max_features: int = 50) -> list[str]:
+def _plot_shap_beeswarm(npz_path: Path, X_csv: Path, out_path: Path, dpi: int, fmt: str, max_features: int = 20, output_key: str | None = None) -> list[str]:
     arrays = _safe_load_npz(npz_path)
     if arrays is None:
         return []
     # pick first output key
-    key = next(iter(arrays))
+    key = output_key if output_key is not None else next(iter(arrays))
     values = arrays[key]
     if values.ndim != 2:
         return []
@@ -1529,11 +1787,10 @@ def _plot_shap_beeswarm(npz_path: Path, X_csv: Path, out_path: Path, dpi: int, f
             except Exception:
                 pass
     else:
-        # best-effort: if values has fewer columns than names, trim names; if more, trim values
-        if values.shape[1] < len(feature_names):
-            feature_names = feature_names[: values.shape[1]]
-        elif values.shape[1] > len(feature_names):
-            values = values[:, : len(feature_names)]
+        print(f"WARNING: SHAP names/values do not align: {npz_path}; skipping rather than guessing labels.", file=sys.stderr)
+        return []
+    if values.shape[0] != len(dfX):
+        return []
     n_features = min(values.shape[1], max_features)
 
     # Compute mean absolute effect and order
@@ -1545,10 +1802,11 @@ def _plot_shap_beeswarm(npz_path: Path, X_csv: Path, out_path: Path, dpi: int, f
     fig, axes = plt.subplots(n_features, 1, figsize=(6.4, 0.28 * n_features + 2), sharex=True)
     if n_features == 1:
         axes = [axes]
+    rng = np.random.default_rng(42)
     for ax, idx, fname in zip(axes, order, selected_features):
         vals = values[:, idx]
         # jitter along x for visibility
-        y = np.random.normal(0, 0.04, size=len(vals))
+        y = rng.normal(0, 0.04, size=len(vals))
         ax.scatter(vals, y, s=6, alpha=0.65, cmap=plt.get_cmap("coolwarm"), c=vals, edgecolors="none")
         ax.set_yticks([])
         ax.set_ylabel(fname, rotation=0, labelpad=80, va="center", fontsize=8)
@@ -1560,7 +1818,7 @@ def _plot_shap_beeswarm(npz_path: Path, X_csv: Path, out_path: Path, dpi: int, f
     return _save(fig, out_path, dpi, fmt)
 
 
-def _plot_shap_artifacts(run_dir: Path, output_dir: Path, dpi: int, fmt: str) -> list[str]:
+def _plot_shap_artifacts(run_dir: Path, output_dir: Path, dpi: int, fmt: str, top_n: int = 25) -> list[str]:
     written: list[str] = []
     out_shap_dir = output_dir / "shap"
     out_shap_dir.mkdir(parents=True, exist_ok=True)
@@ -1573,18 +1831,19 @@ def _plot_shap_artifacts(run_dir: Path, output_dir: Path, dpi: int, fmt: str) ->
 
     for csv in sorted(importance_files):
         # derive a stable base name from the containing stage folder + file stem
-        stage = csv.parent.name
+        stage = _safe_name(str(csv.parent.relative_to(run_dir)))
         base = csv.stem.replace("_shap_importance", "")
         out_name = f"{stage}_{base}_importance"
         written.extend(_plot_shap_importance(csv, out_shap_dir / out_name, dpi, fmt))
 
     for npz in sorted(value_files):
-        stage = npz.parent.name
+        stage = _safe_name(str(npz.parent.relative_to(run_dir)))
         base = npz.stem.replace("_shap_values", "")
         xcsv = npz.parent / f"{base}_shap_X.csv"
         out_name = f"{stage}_{base}_beeswarm"
         if xcsv.is_file():
-            written.extend(_plot_shap_beeswarm(npz, xcsv, out_shap_dir / out_name, dpi, fmt))
+            for key in (_safe_load_npz(npz) or {}):
+                written.extend(_plot_shap_beeswarm(npz, xcsv, out_shap_dir / (out_name + '_' + _safe_name(key)), dpi, fmt, max_features=top_n, output_key=key))
 
     return written
 
@@ -1600,7 +1859,7 @@ def _prediction_title(
 ) -> str:
     target_name = {
         "sepsis": "Sepsis",
-        "culture_gate": "Blood-culture gate",
+        "culture_gate": "Infection gate",
         "resistance_gate": "Resistance gate",
         "gnb": "Etiology",
         "cef_resistance": "Cefalosporin resistance",
@@ -1613,6 +1872,14 @@ def _prediction_title(
         "level3_cefalosporina": "Level 3",
     }.get(stage_key, stage_key)
 
+    if stage_key == 'cascade':
+        return f'{target_name} — final cascade (full holdout)'
+    if stage_key.startswith('stage1/'):
+        return 'Infection gate — full gate holdout'
+    if stage_key.startswith('stage2/'):
+        return f'{target_name} — subtype (gate-positive holdout)'
+    if stage_key.startswith('target_'):
+        return f'{target_name} — direct model'
     stem = prediction_path.stem
     suffix = re.sub(r"^predictions?_?", "", stem, flags=re.IGNORECASE)
     suffix = re.sub(r"[_-]+", " ", suffix).strip()
@@ -1621,6 +1888,95 @@ def _prediction_title(
         return f"{stage_name} — {target_name} ({suffix})"
 
     return f"{stage_name} — {target_name}"
+
+
+def _publication_panel(df, summary, title, output_dir, dpi, fmt):
+    """Binary holdout dashboard using saved probabilities and fitted decisions."""
+    from sklearn.calibration import calibration_curve
+    from sklearn.metrics import brier_score_loss
+    parsed = _prediction_arrays(df, summary)
+    if parsed is None:
+        return []
+    truth, predicted, scores, classes = parsed
+    if len(classes) != 2 or scores is None or predicted is None:
+        return []
+    truth = np.asarray([_normalise_raw_label(v) for v in truth])
+    predicted = np.asarray([_normalise_raw_label(v) for v in predicted])
+    labels = [_normalise_raw_label(v) for v in classes]
+    if not set(truth).issubset(labels) or not set(predicted).issubset(labels):
+        return []
+    y = (truth == labels[1]).astype(int)
+    p = scores[:, 1 if scores.shape[1] > 1 else 0] if scores.ndim == 2 else scores
+    if len(np.unique(y)) < 2 or not np.isfinite(p).all() or np.any((p < 0) | (p > 1)):
+        return []
+    fig, axes = plt.subplots(2, 2, figsize=(10, 8.4), constrained_layout=True)
+    ax = axes[0, 0]
+    fpr, tpr, _ = roc_curve(y, p)
+    ax.plot(fpr, tpr, color=CURVE_COLOR, lw=2, label=f'AUC = {roc_auc_score(y, p):.3f}')
+    ax.plot([0, 1], [0, 1], '--', color=CHANCE_COLOR, lw=1)
+    ax.set(xlabel='False-positive rate', ylabel='Sensitivity', title='A  ROC')
+    ax.legend(loc='lower right', frameon=False)
+    ax = axes[0, 1]
+    precision, recall, _ = precision_recall_curve(y, p)
+    ax.step(recall, precision, where='post', color=CURVE_COLOR, lw=2,
+            label=f'AP = {average_precision_score(y, p):.3f}')
+    ax.axhline(y.mean(), ls='--', color=CHANCE_COLOR, lw=1, label=f'Prevalence = {y.mean():.3f}')
+    ax.set(xlabel='Sensitivity (recall)', ylabel='Precision', title='B  Precision–recall')
+    ax.legend(loc='lower left', frameon=False)
+    ax = axes[1, 0]
+    observed, mean = calibration_curve(y, p, n_bins=10, strategy='quantile')
+    ax.plot(mean, observed, 'o-', color=CURVE_COLOR, markersize=4,
+            label=f'Brier score = {brier_score_loss(y, p):.3f}')
+    ax.plot([0, 1], [0, 1], '--', color=CHANCE_COLOR, lw=1)
+    ax.set(xlabel='Mean predicted probability', ylabel='Observed positive fraction', title='C  Calibration (quantile bins)')
+    ax.legend(loc='upper left', frameon=False)
+    for ax in [axes[0, 0], axes[0, 1], axes[1, 0]]:
+        ax.set(xlim=(0, 1), ylim=(0, 1.02))
+        ax.spines[['top', 'right']].set_visible(False)
+        ax.grid(alpha=.15)
+    ax = axes[1, 1]
+    counts = confusion_matrix(truth, predicted, labels=labels)
+    fractions = np.divide(counts, counts.sum(axis=1, keepdims=True),
+                          out=np.zeros_like(counts, dtype=float), where=counts.sum(axis=1, keepdims=True) != 0)
+    ax.imshow(fractions, cmap='Blues', vmin=0, vmax=1)
+    for i in range(2):
+        for j in range(2):
+            ax.text(j, i, f'{counts[i,j]:,}\n({fractions[i,j]:.1%})', ha='center', va='center',
+                    color='white' if fractions[i,j] > .55 else 'black')
+    ax.set(xticks=[0, 1], yticks=[0, 1], xticklabels=['Negative', 'Positive'],
+           yticklabels=['Negative', 'Positive'], xlabel='Predicted class', ylabel='Observed class', title='D  Confusion matrix (row %)')
+    fig.suptitle(f'{title}\nHoldout n = {len(y):,}; positive class: {classes[1]}', fontsize=12)
+    paths = _save(fig, output_dir / 'performance' / 'publication_panel', dpi, fmt)
+    pd.DataFrame({'observed_fraction': observed, 'mean_predicted_probability': mean}).to_csv(
+        output_dir / 'performance' / 'calibration_points.csv', index=False)
+    return paths
+
+
+def _plot_staged_summary(run_dir, output_dir, dpi, fmt):
+    aggregate = _load_json(run_dir / 'aggregate_summary.json')
+    if aggregate.get('mode') != 'staged':
+        return []
+    parts = [('stage1', 'Gate\nfull gate holdout'), ('stage2', 'Subtype\nrouted holdout'),
+             ('cascade', 'Final cascade\nfull endpoint holdout')]
+    metrics = [('average_precision', 'Average precision'), ('roc_auc', 'ROC AUC'), ('f1_macro', 'Macro F1')]
+    fig, ax = plt.subplots(figsize=(8.5, 4.7), constrained_layout=True)
+    colors = ['#0072B2', '#E69F00', '#009E73']
+    records = []
+    for j, (key, label) in enumerate(metrics):
+        values = [aggregate.get(part, {}).get('metrics', {}).get(key, np.nan) for part, _ in parts]
+        bars = ax.bar(np.arange(3) + (j-1)*.24, values, .22, label=label, color=colors[j])
+        ax.bar_label(bars, labels=[f'{v:.3f}' if np.isfinite(v) else 'NA' for v in values], fontsize=8, padding=3)
+        for (part, _), value in zip(parts, values):
+            records.append({'stage': part, 'metric': key, 'value': value,
+                            'test_rows': aggregate.get(part, {}).get('test_rows')})
+    ax.set(xticks=np.arange(3), xticklabels=[label for _, label in parts], ylim=(0, 1.15),
+           ylabel='Score', title='Staged evaluation: different targets / cohorts')
+    ax.spines[['top', 'right']].set_visible(False)
+    ax.legend(ncol=3, loc='upper center', frameon=False)
+    fig.text(.5, -.025, 'Descriptive comparison only: gate and routed-stage scores do not estimate final endpoint performance.',
+             ha='center', fontsize=8)
+    pd.DataFrame(records).to_csv(output_dir / 'staged_metrics.csv', index=False)
+    return _save(fig, output_dir / 'staged_metrics', dpi, fmt)
 
 
 def process_prediction_file(
@@ -1642,6 +1998,10 @@ def process_prediction_file(
     if df.empty:
         return []
 
+    if "gate_positive" in df and "stage2" in stage_dir.relative_to(run_dir).parts:
+        df = df.loc[df.gate_positive.astype(str).str.lower().isin(["true", "1"])]
+        if df.empty:
+            return []
     parsed = _prediction_arrays(df, summary)
     if parsed is None:
         print(
@@ -1654,7 +2014,14 @@ def process_prediction_file(
     target_kind = _target_kind(stage_key, prediction_path, run_dir)
     target_title = _prediction_title(target_kind, stage_key, prediction_path)
 
-    written: list[str] = []
+    written = _publication_panel(df, summary, target_title, output_dir, dpi, fmt)
+    if stage_key != "cascade":
+        written.extend(
+            _plot_probability_density(
+                target_kind, target_title, y_true, scores, classes, summary,
+                prediction_path, output_dir, dpi, fmt,
+            )
+        )
 
     if y_pred is not None:
         written.extend(
@@ -1669,6 +2036,34 @@ def process_prediction_file(
                 fmt,
             )
         )
+
+    if len(classes) > 2 and scores is not None and scores.ndim == 2:
+        truth = _labels_from_classes(target_kind, y_true, classes)
+        labels = _display_class_names(target_kind, classes)
+        for kind in ("roc", "pr"):
+            fig, ax = plt.subplots(figsize=(7, 6))
+            plotted = 0
+            for i, label in enumerate(labels):
+                binary = (truth == label).astype(int)
+                if len(np.unique(binary)) != 2:
+                    continue
+                if kind == "roc":
+                    x, y, _ = roc_curve(binary, scores[:, i])
+                    value = roc_auc_score(binary, scores[:, i])
+                else:
+                    y, x, _ = precision_recall_curve(binary, scores[:, i])
+                    value = average_precision_score(binary, scores[:, i])
+                ax.plot(x, y, label=f"{label} ({value:.3f})")
+                plotted += 1
+            if plotted:
+                ax.set(xlabel="False-positive rate" if kind == "roc" else "Recall",
+                       ylabel="True-positive rate" if kind == "roc" else "Precision",
+                       title=f"{target_title} — one-vs-rest {kind.upper()}")
+                ax.legend(fontsize=8)
+                written.extend(_save(fig, output_dir / "performance" / f"{kind}_multiclass", dpi, fmt))
+            else:
+                plt.close(fig)
+        return written
 
     curve = _curve_data(
         target_kind,
@@ -1705,6 +2100,9 @@ def process_run(
 ) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    if getattr(args, 'prepare_artifacts', False):
+        from .result_artifacts import prepare_run_artifacts
+        prepare_run_artifacts(run_dir)
     stage_results = discover_stage_results(run_dir)
 
     print("=" * 72)
@@ -1719,11 +2117,7 @@ def process_run(
 
     written: list[str] = []
 
-    for stage_key, _stage_label in STAGE_ORDER:
-        if stage_key not in stage_results:
-            continue
-
-        stage_data = stage_results[stage_key]
+    for stage_key, stage_data in stage_results.items():
         summary = stage_data["summary"]
         stage_dir = stage_data["directory"]
 
@@ -1731,7 +2125,18 @@ def process_run(
             print(f"Skipping stage: {stage_key}")
             continue
 
-        prediction_files = _prediction_files(stage_dir)
+        prediction_files = ([run_dir / "cascade_predictions.csv"] if stage_key == "cascade"
+                            else _prediction_files(stage_dir))
+        # Stage 1 and stage 2 retain their own folders.  The final cascade is
+        # an end-to-end evaluation of the same endpoint on the full holdout,
+        # so keep its plots alongside the run-level plots rather than adding a
+        # redundant third folder.  It remains identifiable in titles and in
+        # the staged metrics table/manifest.
+        stage_output = (
+            output_dir / stage_key
+            if stage_key not in {"direct", "cascade"}
+            else output_dir
+        )
 
         for prediction_path in prediction_files:
             print(f"Plotting: {prediction_path.name}")
@@ -1742,15 +2147,20 @@ def process_run(
                     prediction_path=prediction_path,
                     summary=summary,
                     run_dir=run_dir,
-                    output_dir=output_dir,
+                    output_dir=stage_output,
                     dpi=args.dpi,
                     fmt=args.fmt,
                 )
             )
 
-        # Classification reports are the authoritative source for
-        # per-category Precision/Recall/F1.
-        for report_path, report in discover_reports(stage_dir):
+        # Text reports are used by legacy runs. Current benchmark outputs
+        # store the same per-class values in summary.json instead.
+        reports = discover_reports(stage_dir)
+        if not reports:
+            summary_metrics = _class_metrics_from_summary(summary)
+            if summary_metrics is not None:
+                reports = [(stage_dir / "summary_metrics.txt", summary_metrics)]
+        for report_path, report in reports:
             target_kind = _report_target_kind(
                 stage_key,
                 report_path,
@@ -1769,11 +2179,13 @@ def process_run(
                     target_title,
                     report_path,
                     report,
-                    output_dir,
+                    stage_output,
                     args.dpi,
                     args.fmt,
                 )
             )
+
+    written.extend(_plot_staged_summary(run_dir, output_dir, args.dpi, args.fmt))
 
     # Manifest: deliberately compact and reproducible.
     manifest = {
@@ -1788,8 +2200,11 @@ def process_run(
             "pr_curve",
             "merged_metric_curves",
             "per_category_precision_recall_f1",
+            "binary_probability_density_with_threshold",
         ],
         "class_labels": TARGET_LABELS,
+        "dpi": args.dpi, "format": args.fmt,
+        "evaluation_note": "Holdout after benchmark selection; not independent external validation. Stage-2 plots condition on gate-positive rows.",
     }
 
     (output_dir / "plot_manifest.json").write_text(
@@ -1821,10 +2236,30 @@ def process_run(
     except Exception as exc:
         print(f"WARNING: could not produce processing plots: {exc}", file=sys.stderr)
     try:
-        written_shap = _plot_shap_artifacts(run_dir, output_dir, args.dpi, args.fmt)
+        written_shap = _plot_shap_artifacts(run_dir, output_dir, args.dpi, args.fmt, top_n=args.top_n)
         written.extend(written_shap)
     except Exception as exc:
         print(f"WARNING: could not produce SHAP plots: {exc}", file=sys.stderr)
+
+    # Training-fitted rankings are distinct from holdout SHAP explanations.
+    for ranking in sorted(run_dir.rglob("feature_importance.csv")):
+        table = pd.read_csv(ranking).sort_values("importance", ascending=False).head(getattr(args, "top_n", 20)).sort_values("importance")
+        if table.empty:
+            continue
+        fig, ax = plt.subplots(figsize=(9, max(4, len(table) * .28)))
+        ax.barh(table.feature, table.importance, color=CURVE_COLOR)
+        ax.set_xlabel(str(table.method.iloc[0]))
+        ax.set_title(f"Top {len(table)} features — training-fitted model")
+        ax.spines[["top", "right"]].set_visible(False)
+        dest = output_dir / ranking.parent.relative_to(run_dir) / "training_feature_importance"
+        written.extend(_save(fig, dest, args.dpi, args.fmt))
+    # Include optional processing, SHAP and feature plots in the final manifest.
+    manifest["plots"] = sorted(written)
+    manifest["n_plots"] = len(written)
+    manifest["plot_types"] += ["publication_panel", "calibration", "staged_metrics", "training_feature_importance", "processing", "shap"]
+    (output_dir / "plot_manifest.json").write_text(json.dumps(manifest, indent=2))
+    import yaml
+    (output_dir / "plot_manifest.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
 
     print("-" * 72)
     print(f"Created {len(written)} plot file(s).")
@@ -1867,7 +2302,7 @@ def main() -> int:
             if len(run_dirs) == 1:
                 output_dir = args.output_dir.resolve()
             else:
-                output_dir = args.output_dir.resolve() / run_dir.name
+                output_dir = args.output_dir.resolve() / run_dir.relative_to(root)
         else:
             output_dir = run_dir / "plots"
 

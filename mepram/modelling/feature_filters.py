@@ -380,7 +380,8 @@ def fit_iqr_bounds(
         lower = Q1 - iqr_multiplier * IQR
         upper = Q3 + iqr_multiplier * IQR
 
-    Returns a dictionary that can be reused on validation/test data.
+    Features with zero/nonfinite training IQR are left unchanged. Returns a
+    dictionary that can be reused on validation/test data.
     """
 
     if columns is None:
@@ -403,6 +404,11 @@ def fit_iqr_bounds(
         q1 = values.quantile(0.25)
         q3 = values.quantile(0.75)
         iqr = q3 - q1
+
+        # A zero-width IQR is common for sparse binary/count predictors. Bounds
+        # of [q1, q3] would incorrectly erase every rare non-modal value.
+        if not np.isfinite(iqr) or iqr <= 0:
+            continue
 
         lower = q1 - iqr_multiplier * iqr
         upper = q3 + iqr_multiplier * iqr
