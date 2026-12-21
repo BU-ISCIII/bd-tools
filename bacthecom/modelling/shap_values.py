@@ -42,6 +42,14 @@ def _make_explainer(estimator, background, shap):
         # can choose an exact/partition explainer for a callable and make a
         # 1000-row explanation unexpectedly exponential in feature count.
         return shap.Explainer(predict_positive, background, algorithm="permutation")
+    # SHAP's tree loader is incompatible with some newer XGBoost models whose
+    # base_score is stored as a vector.  Use the callable model-agnostic path
+    # for XGBClassifier, targeting the positive-class probability explicitly.
+    if estimator.__class__.__name__.startswith("XGB"):
+        def predict_positive(data):
+            return estimator.predict_proba(data)[:, 1]
+
+        return shap.Explainer(predict_positive, background, algorithm="permutation")
     return shap.Explainer(_unwrap_estimator(estimator), background)
 
 

@@ -1,14 +1,22 @@
 {
   "output_dir": "01-training",
+  "tracking": {
+    "enabled": true,
+    "strict": false,
+    "experiment": "bacthecom_modelling",
+    "tracking_uri": "sqlite:////data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/ANALYSIS/04-TRAINING/bacthecom_training_mlflow/bacthecom_training_mlflow.db",
+    "artifact_location": "/data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/ANALYSIS/04-TRAINING/bacthecom_training_mlflow/artifacts",
+    "log_artifacts": true
+  },
   "holdout": {
     "test_size": 0.30,
     "seed": 42,
     "stratify_by_hospital_and_target": true
   },
   "training": {
-    "n_trials": 250,
+    "n_trials": 150,
     "cv_splits": 5,
-    "n_cpus": 4,
+    "n_cpus": 8,
     "threshold": null,
     "pruning": true,
     "pruning_startup_trials": 5,
@@ -24,6 +32,9 @@
     "method": "sigmoid",
     "cv": 3,
     "ensemble": true
+  },
+  "optuna": {
+    "cv_splits": 3
   },
   "evaluation": {
     "nested_cv": {

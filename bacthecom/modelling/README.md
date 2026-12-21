@@ -129,3 +129,10 @@ artifacts rather than an independent external evaluation.
 Prediction applies the run's hospital filter and emits only matching rows.
 The CSV includes the original `row_index` and available patient/episode
 identifiers so predictions can be joined back to the source data.
+# MLflow tracking
+
+Full-data training runs use the shared `bacthecom.tracking` adapter. The
+`tracking` block in `config/training_config.json` controls the MLflow
+experiment, tracking URI and artifact logging. Existing model directories,
+JSON summaries, predictions and SHAP outputs remain unchanged and are also
+uploaded as MLflow artifacts.

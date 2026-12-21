@@ -7,7 +7,7 @@
   "job_name": "bacthecom_training",
   "partition": "middle_idx",
   "time": "2-00:00:00",
-  "memory": "16G",
+  "memory": "32G",
   "account": null,
   "qos": null,
   "max_parallel_runs": 100

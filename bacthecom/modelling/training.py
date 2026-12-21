@@ -22,6 +22,7 @@ from .shap_values import save_shap_values
 from .rfecv import grouped_folds, grouped_train_test_split
 from .thresholds import binary_metrics
 from .thresholds import select_thresholds
+from bacthecom.tracking import TrackingSession
 
 TRAINING_MODE = "development_grouped_cv_test_holdout"
 
@@ -33,12 +34,34 @@ def read_config(path):
         "data", "output_dir", "training", "runs", "group_columns", "benchmark_handoff",
         "benchmark_pipeline", "rfecv",
     }
-    optional = {"feature_exclusion_patterns", "calibration_variants", "perform_rfecv", "holdout"}
+    optional = {"feature_exclusion_patterns", "calibration_variants", "perform_rfecv", "holdout", "tracking", "optuna"}
     optional.update({"threshold_selection", "evaluation"})
     if not required <= set(cfg) or set(cfg) - required - optional:
         raise ValueError(f"Config keys must be {sorted(required | optional)}")
     cfg["data"] = str((path.parent / cfg["data"]).resolve())
     cfg["output_dir"] = str((path.parent / cfg["output_dir"]).resolve())
+    # Centralize tracking and Optuna state at the analysis level. Each job is
+    # still an independent MLflow run and Optuna study.
+    analysis_dir = path.parent
+    analysis_name = re.sub(r"^\d{8}_", "", analysis_dir.name)
+    training_root = analysis_dir.parent
+    tracking = cfg.setdefault("tracking", {})
+    tracking["enabled"] = bool(tracking.get("enabled", True))
+    tracking.setdefault("strict", False)
+    tracking["experiment"] = analysis_name or "bacthecom_training"
+    tracking["tracking_uri"] = "sqlite:///" + str(
+        training_root / "bacthecom_training_mlflow" / "bacthecom_training_mlflow.db"
+    )
+    tracking["artifact_location"] = str(
+        training_root / "bacthecom_training_mlflow" / "artifacts"
+    )
+    tracking["log_artifacts"] = True
+    optuna = cfg.setdefault("optuna", {})
+    optuna["storage_path"] = str(
+        Path(cfg["output_dir"]) / str(optuna.get("database", "optuna.db"))
+    )
+    optuna.setdefault("study_name", "run_name")
+    optuna.setdefault("cv_splits", 3)
     if not cfg["group_columns"]:
         raise ValueError("Configure group_columns with patient identifier columns")
     if not cfg["runs"]:
@@ -103,6 +126,9 @@ def read_config(path):
         raise ValueError("Invalid training settings")
     if training_cfg["threshold"] is not None and not 0 < training_cfg["threshold"] < 1:
         raise ValueError("training.threshold must be between 0 and 1")
+    optuna_cfg = cfg["optuna"]
+    if optuna_cfg["cv_splits"] < 2:
+        raise ValueError("optuna.cv_splits must be at least 2")
     timeout = training_cfg.get("timeout_seconds")
     if timeout is not None and timeout <= 0:
         raise ValueError("training.timeout_seconds must be positive or null")
@@ -175,7 +201,7 @@ def validate_run(data, X, groups, cfg, run):
     )
 
 
-def prepare_output_for_retry(output_dir):
+def prepare_output_for_retry(output_dir, shared_optuna_db=None):
     """Skip completed runs, resume checkpoints, archive unrecoverable attempts."""
     if not output_dir.exists():
         return "run"
@@ -239,6 +265,8 @@ def prepare_output_for_retry(output_dir):
     # outer fold, rather than at predictions/ itself.
     checkpoint_names = ("rfecv_history.json", "optuna.db")
     recoverable = any((predictions / name).is_file() for name in checkpoint_names)
+    if shared_optuna_db is not None and Path(shared_optuna_db).is_file():
+        recoverable = True
     if not recoverable and predictions.is_dir():
         recoverable = any(
             path.is_file()
@@ -415,7 +443,7 @@ def evaluate_nested_cv(X, y, groups, cfg, run, output_dir):
     for fold_index, (train_idx, valid_idx) in enumerate(folds):
         fold_dir = nested_dir / f"outer_fold_{fold_index}"
         inner_cfg = copy.deepcopy(cfg)
-        inner_cfg["training"]["cv_splits"] = settings["inner_cv_splits"]
+        inner_cfg["optuna"]["cv_splits"] = settings["inner_cv_splits"]
         inner_cfg["training"]["n_trials"] = settings["n_trials"]
         inner_cfg["training"]["timeout_seconds"] = settings["timeout_seconds"]
         if inner_cfg.get("perform_rfecv", "nested") == "grouped":
@@ -783,15 +811,36 @@ def run(config_path, run_name=None, validate_only=False):
         if validate_only:
             validate_run(data, X, groups, cfg, run)
             continue
-        try:
-            if prepare_output_for_retry(output_dir) == "complete":
-                ensure_oof_artifacts(data, X, groups, cfg, run, output_dir)
-                ensure_shap_artifacts(data, X, cfg, run, output_dir)
-                save_run_metrics(output_dir, run, cfg)
-                log_progress(f"Skipping completed run: {run['name']}")
-                continue
-            train_run(data, X, groups, cfg, run, output_dir)
-        except Exception as error:
-            if output_dir.exists() and not (output_dir / "COMPLETE.json").exists():
-                save_json(output_dir / "FAILED.json", {"error": repr(error)})
-            raise
+        tags = {
+            "workflow": "modelling",
+            "run": run["name"],
+            "target": run["target"],
+            "algorithm": run["algorithm"],
+            "hospital": str(run.get("benchmark", {}).get("hospital", "all")),
+        }
+        with TrackingSession(cfg, run["name"], params=run, tags=tags) as tracking:
+            try:
+                if prepare_output_for_retry(
+                    output_dir, shared_optuna_db=cfg["optuna"]["storage_path"]
+                ) == "complete":
+                    ensure_oof_artifacts(data, X, groups, cfg, run, output_dir)
+                    ensure_shap_artifacts(data, X, cfg, run, output_dir)
+                    save_run_metrics(output_dir, run, cfg)
+                    log_progress(f"Skipping completed run: {run['name']}")
+                else:
+                    train_run(data, X, groups, cfg, run, output_dir)
+                metrics_path = output_dir / "metrics.json"
+                if metrics_path.is_file():
+                    tracking.log_metrics(json.loads(metrics_path.read_text(encoding="utf-8")))
+                # Keep the model and other bulky training outputs in the
+                # analysis folder. MLflow receives only reproducibility and
+                # inspection artifacts.
+                tracking.log_artifacts(output_dir / "predictions", artifact_path="predictions")
+                if (output_dir / "plots").is_dir():
+                    tracking.log_artifacts(output_dir / "plots", artifact_path="plots")
+                if tracking.run_id:
+                    log_progress(f"MLflow run {tracking.run_id}: {run['name']}")
+            except Exception as error:
+                if output_dir.exists() and not (output_dir / "COMPLETE.json").exists():
+                    save_json(output_dir / "FAILED.json", {"error": repr(error)})
+                raise

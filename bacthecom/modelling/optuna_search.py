@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 import numpy as np
 import optuna
@@ -23,6 +26,44 @@ from .rfecv import cross_validation_folds, select_features
 from .thresholds import select_thresholds
 
 
+@contextmanager
+def _optuna_initialization_lock(database: Path):
+    """Serialize Optuna schema/study initialization across Slurm workers."""
+    import fcntl
+
+    database.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = database.with_name(f"{database.name}.init.lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _shared_optuna_storage(cfg, output_dir: Path, run_name: str):
+    """Return shared per-analysis Optuna storage and a compatibility link."""
+    configured = cfg.get("optuna", {}).get("storage_path")
+    database = Path(configured) if configured else output_dir / "optuna.db"
+    database = database if database.is_absolute() else Path.cwd() / database
+    database.parent.mkdir(parents=True, exist_ok=True)
+    compatibility_path = output_dir / "optuna.db"
+    if not compatibility_path.exists():
+        try:
+            compatibility_path.symlink_to(os.path.relpath(database, output_dir))
+        except OSError:
+            pass
+    storage_url = "sqlite:///" + str(database)
+    with _optuna_initialization_lock(database):
+        storage = optuna.storages.RDBStorage(
+            url=storage_url,
+            engine_kwargs={"connect_args": {"timeout": 60}},
+        )
+    configured_name = cfg.get("optuna", {}).get("study_name", "run_name")
+    study_name = run_name if configured_name == "run_name" else str(configured_name)
+    return storage, study_name, database
+
+
 def _fingerprint(X, y, groups, cohorts, cfg, run, params):
     digest = hashlib.sha256(json.dumps({
         "schema": 1,
@@ -32,7 +73,8 @@ def _fingerprint(X, y, groups, cohorts, cfg, run, params):
         "group_columns": cfg["group_columns"],
         "feature_exclusion_patterns": cfg.get("feature_exclusion_patterns", []),
         "benchmark_pipeline": cfg.get("benchmark_pipeline", {}),
-        "training": {key: cfg["training"].get(key) for key in ("cv_splits", "n_cpus")},
+        "training": {"n_cpus": cfg["training"].get("n_cpus")},
+        "optuna": {"cv_splits": cfg.get("optuna", {}).get("cv_splits", 3)},
     }, sort_keys=True, default=str).encode("utf-8"))
     for value in (X, y, groups, cohorts):
         if value is not None:
@@ -44,12 +86,13 @@ def _fingerprint(X, y, groups, cohorts, cfg, run, params):
 def optimize(X, y, groups, cfg, run, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
     training = cfg["training"]
+    optuna_cfg = cfg.get("optuna", {})
     baseline = run["benchmark"].get("model_parameter_overrides", {})
     task_type = run["benchmark"]["target"]["task_type"]
     hospital_col = hospital_column(run["benchmark"])
     cohorts = X[hospital_col] if hospital_col in X.columns else None
     folds = cross_validation_folds(
-        X, y, groups, task_type, training["cv_splits"], run["seed"], cohorts
+        X, y, groups, task_type, optuna_cfg.get("cv_splits", 3), run["seed"], cohorts
     )
 
     mode = cfg.get("perform_rfecv", "nested")
@@ -186,16 +229,18 @@ def optimize(X, y, groups, cfg, run, output_dir):
         trial.set_user_attr("fold_scores", scores)
         return float(np.mean(scores))
 
-    study = optuna.create_study(
-        direction="maximize", storage="sqlite:///" + str(output_dir / "optuna.db"),
-        study_name=run["name"] + "_grouped_cv",
-        load_if_exists=True,
-        sampler=optuna.samplers.TPESampler(seed=run["seed"]),
-        pruner=(optuna.pruners.MedianPruner(
-            n_startup_trials=training.get("pruning_startup_trials", 5),
-            n_warmup_steps=training.get("pruning_min_folds", 2),
-        ) if training.get("pruning", True) else optuna.pruners.NopPruner()),
-    )
+    storage, study_name, database = _shared_optuna_storage(cfg, output_dir, run["name"])
+    with _optuna_initialization_lock(database):
+        study = optuna.create_study(
+            direction="maximize", storage=storage,
+            study_name=study_name,
+            load_if_exists=True,
+            sampler=optuna.samplers.TPESampler(seed=run["seed"]),
+            pruner=(optuna.pruners.MedianPruner(
+                n_startup_trials=training.get("pruning_startup_trials", 5),
+                n_warmup_steps=training.get("pruning_min_folds", 2),
+            ) if training.get("pruning", True) else optuna.pruners.NopPruner()),
+        )
     if baseline and not study.get_trials(deepcopy=False):
         study.enqueue_trial(baseline)
 

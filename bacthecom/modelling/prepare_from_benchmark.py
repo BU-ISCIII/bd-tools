@@ -96,7 +96,7 @@ def make_config(handoff, group_columns):
                 calibration['enabled'] = False
             feature_policy['calibration'] = calibration
             config['runs'].append({
-                'name': f"full__{r['name']}__{variant}",
+                'name': f"{r['name']}__{variant}",
                 'mode': 'TARGET',
                 'target': r['target']['name'],
                 'algorithm': base_algorithm,
