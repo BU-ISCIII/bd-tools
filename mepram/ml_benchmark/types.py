@@ -30,6 +30,22 @@ class FeatureSetSpec:
 
 
 @dataclass(frozen=True)
+class MissingDataPolicySpec:
+    """Train-fitted missing-data strategy compared as a benchmark dimension."""
+
+    name: str
+    max_feature_missing_fraction: Optional[float] = None
+    numeric_imputation: Optional[str] = None
+    binary_imputation: str = "most_frequent"
+    categorical_imputation: Optional[str] = None
+    add_missing_indicators: bool = False
+    missing_indicator_threshold: float = 0.10
+    knn_neighbors: int = 10
+    knn_weights: str = "distance"
+    compatible_models: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class FeatureGroupSpec:
     name: str
     description: Optional[str] = None
@@ -99,6 +115,8 @@ class SplitSpec:
     cv_splits: int = 5
     random_state: int = 42
     stratify: bool = True
+    shared_across_jobs: bool = False
+    group_column: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +179,14 @@ class TuningSpec:
     models: List[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class EvaluationSpec:
+    """Controls candidate selection and access to the held-out test set."""
+
+    evaluate_test: bool = True
+    selection_rule: str = "one_standard_error"
+
+
 @dataclass
 class PipelineBuildResult:
     pipeline: Any
@@ -188,13 +214,17 @@ class BenchmarkJob:
     feature_policy: FeaturePolicySpec
     feature_view: FeatureViewSpec
     feature_set: FeatureSetSpec
+    missing_data_policy: Optional[MissingDataPolicySpec] = None
 
     @property
     def slug(self) -> str:
-        return (
+        base = (
             f"{self.target.name}__{self.model_name}__"
             f"{self.feature_view.name}__{self.feature_set.name}"
         )
+        if self.missing_data_policy is not None:
+            return f"{base}__{self.missing_data_policy.name}"
+        return base
 
 
 @dataclass
@@ -225,9 +255,11 @@ class BenchmarkConfig:
     feature_groups: Dict[str, FeatureGroupSpec]
     feature_views: List[FeatureViewSpec]
     feature_sets: List[FeatureSetSpec]
+    missing_data_policies: List[MissingDataPolicySpec]
     split: SplitSpec
     row_filters: RowFilterSpec = field(default_factory=RowFilterSpec)
     feature_selection: FeatureSelectionSpec = field(
         default_factory=FeatureSelectionSpec
     )
     tuning: TuningSpec = field(default_factory=TuningSpec)
+    evaluation: EvaluationSpec = field(default_factory=EvaluationSpec)

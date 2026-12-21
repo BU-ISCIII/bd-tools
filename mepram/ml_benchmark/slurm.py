@@ -16,6 +16,7 @@ def render_slurm_script(
     invoked_script_path: Path | str | None = None,
     dense_array: bool = False,
     job_matrix_file: Path | str | None = None,
+    evaluate_test: bool = False,
     array_start: int | None = None,
     array_end: int | None = None,
     array_offset: int = 0,
@@ -71,6 +72,7 @@ def render_slurm_script(
         if array_offset
         else ""
     )
+    evaluate_test_arg = " --evaluate-test" if evaluate_test else ""
 
     directives = [
         "#!/bin/bash",
@@ -111,7 +113,7 @@ def render_slurm_script(
 
         "${{PYTHON_BIN}}" {script_path} \\
           --config {config_path} \\
-{job_matrix_arg}{array_offset_arg}          --array-index "$SLURM_ARRAY_TASK_ID"
+{job_matrix_arg}{array_offset_arg}          --array-index "$SLURM_ARRAY_TASK_ID"{evaluate_test_arg}
         """
     )
 
@@ -150,6 +152,7 @@ def write_slurm_script(
     invoked_script_path: Path | str | None = None,
     dense_array: bool = False,
     job_matrix_file: Path | str | None = None,
+    evaluate_test: bool = False,
     array_start: int | None = None,
     array_end: int | None = None,
     array_offset: int = 0,
@@ -163,6 +166,7 @@ def write_slurm_script(
             invoked_script_path=invoked_script_path,
             dense_array=dense_array,
             job_matrix_file=job_matrix_file,
+            evaluate_test=evaluate_test,
             array_start=array_start,
             array_end=array_end,
             array_offset=array_offset,

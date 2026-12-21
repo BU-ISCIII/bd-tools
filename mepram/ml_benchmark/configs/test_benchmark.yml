@@ -24,6 +24,11 @@ split:
   random_state: 42
   stratify: true
 
+# For a real clinical benchmark, set shared_across_jobs: true and identify the
+# patient/group column so every candidate gets the same assignment.
+  shared_across_jobs: false
+  group_column:
+
 row_filters:
   cohort_filters: []
   feature_na_filter:
@@ -33,6 +38,22 @@ row_filters:
     include_patterns:
       - "*"
     exclude_columns: []
+
+missing_data_policies:
+  - name: median_indicators_drop20
+    max_feature_missing_fraction: 0.20
+    numeric_imputation: median
+    binary_imputation: most_frequent
+    categorical_imputation: most_frequent
+    add_missing_indicators: true
+    missing_indicator_threshold: 0.10
+
+  - name: median_indicators_no_drop
+    max_feature_missing_fraction:
+    numeric_imputation: median
+    binary_imputation: most_frequent
+    categorical_imputation: most_frequent
+    add_missing_indicators: true
 
 targets:
   - name: example_outcome
@@ -118,6 +139,10 @@ tuning:
   reuse_existing: true
   storage: sqlite
   models: []
+
+evaluation:
+  evaluate_test: false
+  selection_rule: one_standard_error
 
 compute:
   default_n_jobs: 1

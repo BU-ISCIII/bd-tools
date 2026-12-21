@@ -42,6 +42,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model")
     parser.add_argument("--feature-view")
     parser.add_argument("--feature-set")
+    parser.add_argument("--missing-data-policy")
     parser.add_argument("--job-matrix-file", type=Path)
     parser.add_argument("--print-job-matrix", action="store_true")
     parser.add_argument("--print-slurm-array", action="store_true")
@@ -49,6 +50,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--write-slurm-script", type=Path)
     parser.add_argument("--build-report", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--evaluate-test",
+        action="store_true",
+        help=(
+            "Explicitly evaluate the held-out test set. Omit during candidate "
+            "screening so model selection remains validation-only."
+        ),
+    )
     return parser
 
 
@@ -72,6 +81,14 @@ def select_jobs(args: argparse.Namespace, jobs):
 
     if args.feature_set:
         selected = [job for job in selected if job.feature_set.name == args.feature_set]
+
+    if args.missing_data_policy:
+        selected = [
+            job
+            for job in selected
+            if job.missing_data_policy is not None
+            and job.missing_data_policy.name == args.missing_data_policy
+        ]
 
     return selected
 
@@ -131,7 +148,12 @@ def main() -> None:
         return
 
     results = [
-        run_job(config, job, dry_run=args.dry_run)
+        run_job(
+            config,
+            job,
+            dry_run=args.dry_run,
+            evaluate_test=True if args.evaluate_test else None,
+        )
         for job in selected
     ]
 

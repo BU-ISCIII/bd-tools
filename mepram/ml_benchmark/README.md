@@ -12,11 +12,13 @@ package becomes the reusable implementation.
 This first slice establishes:
 
 - YAML config loading.
-- `target x model x feature_view x feature_set` job-matrix expansion.
+- `target x model x feature_view x feature_set x missing_data_policy`
+  job-matrix expansion.
 - Manual feature groups and feature views for comparing alternative clinical
   representations, such as raw, binary, or categorical vital-sign encodings.
-- Configurable row filters for cohort restrictions and feature-missingness
-  row exclusion, with audit counts.
+- Stable group-hash development/test assignments shared by candidate jobs.
+- Train-fitted feature-missingness removal, KNN/median/native alternatives,
+  binary imputation, and missing indicators.
 - Model-specific feature policies for scaling, categorical handling, and
   correlation-filter behavior.
 - Leakage-safe pipeline construction for imputation, encoding, scaling, qcut
@@ -53,8 +55,9 @@ Each job first creates a held-out test set using `split.test_size`. The test set
 is not used for cross-validation, feature selection, model selection, or
 preprocessing decisions. Cross-validation is then run only inside the remaining
 training rows. Each validation fold builds and fits its own pipeline using only
-that fold's training rows. After validation, a final pipeline is fitted on the
-full training subset and evaluated once on the held-out test set.
+that fold's training rows. During screening, `evaluation.evaluate_test: false`
+keeps test outcomes inaccessible. After CV-only selection, rerun one chosen
+finalist with `--evaluate-test` for confirmatory evaluation.
 
 ## Helper Commands
 
@@ -103,7 +106,21 @@ python ml_benchmark/run_benchmark.py \
   --target sepsis \
   --model logistic \
   --feature-view raw_vitals \
-  --feature-set all_features
+  --feature-set all_features \
+  --missing-data-policy median_indicators_drop20
+```
+
+Evaluate one CV-selected finalist on the held-out test set:
+
+```bash
+python ml_benchmark/run_benchmark.py \
+  --config mepram/config/ml_benchmark.yml \
+  --target sepsis \
+  --model logistic \
+  --feature-view raw_vitals \
+  --feature-set shap_rfecv_top_20 \
+  --missing-data-policy median_indicators_drop20 \
+  --evaluate-test
 ```
 
 Build aggregate comparison reports after jobs have completed:
@@ -115,7 +132,7 @@ python ml_benchmark/run_benchmark.py \
 ```
 
 Completed jobs write `summary.json`, `cv_results.csv`,
-`validation_predictions.csv`, `test_predictions.csv`,
+`validation_predictions.csv`, and, only when explicitly enabled, `test_predictions.csv`,
 `diagnostics_manifest.json`, `final_features.csv`,
 `feature_filtering_audit.csv`, `imputation_report.csv`,
 `correlation_matrix.csv`, `correlation_pairs.csv`,
@@ -141,7 +158,12 @@ Root-level report files are reserved for tables and plots that compare more
 than one job or target:
 
 - `job_comparison.csv`: one row per completed job with validation/test metrics.
-- `model_rankings.csv`: per-target ranks using each target's main metric.
+- `model_rankings.csv`: validation-only average-precision ranks (positive-class
+  binary AP or macro one-vs-rest multiclass AP).
+- `candidate_selection.csv`: AP-specific fold uncertainty, the one-standard-error
+  shortlist, and a parsimonious recommendation.
+- `recommended_candidates.json`: compact per-target contracts identifying the
+  PR-selected model, view, feature set, missing-data policy, and CV evidence.
 - `class_level_metrics.csv`: precision, recall, F1, and support by class.
 - `calibration_metrics.csv`: Brier score and ECE by class and top-label.
 - `calibration_curves.csv`: binned reliability data behind calibration plots.
@@ -171,14 +193,24 @@ Binary jobs get ROC, PR, and calibration plots using the positive-class
 probability. Multiclass jobs get confusion matrices, class-level metrics, and
 one-vs-rest ROC/PR curves when class probability columns are available.
 
+For the staged `_05` shortlist, `selection_model.py` ranks each target by
+out-of-fold average precision (AP), consistent with the rebuilt `_04` report.
+Binary AP uses the configured positive class; multiclass AP is the unweighted
+mean of one-vs-rest class APs. Saved multiclass predictions supply this metric
+for older jobs. It writes per-target validation ROC and PR overlays; the
+dependent `_06` summary writes corresponding held-out test overlays and the
+validation-to-test AP gap without re-ranking. This preserves existing YAML
+job definitions and keeps held-out test results out of selection.
+
 ## Row Filters
 
 Row filtering is configured separately from feature preprocessing because it
 changes the cohort before train/test splitting. Cohort filters are applied after
 missing active-target rows are removed and before the held-out test split.
-Feature-NA row filters are applied after target removal, feature-view selection,
-and feature-policy column drops, so they use the actual candidate feature matrix
-for the current job.
+Predictor-based row removal is retained for backwards compatibility but should
+normally remain disabled. It changes the clinical population and can make
+feature views incomparable. Use `missing_data_policies` for train-fitted
+feature removal and imputation instead.
 
 Available cohort rule types are:
 
@@ -220,6 +252,43 @@ filters are configured the audit reports `not_configured`; when filters are
 present but disabled it reports `disabled`; when enabled filters run it reports
 `applied` with before/after row counts.
 
+## Missing-data policies
+
+Missing-data policies are compared on the same patients and folds. Feature
+missingness thresholds, indicator columns, and imputer parameters are learned
+from the current training fold only. Numeric strategies are `median`, `mean`,
+`most_frequent`, `knn`, and `none`; binary columns normally use
+`most_frequent` separately.
+
+```yaml
+missing_data_policies:
+  - name: median_indicators_drop20
+    max_feature_missing_fraction: 0.20
+    numeric_imputation: median
+    binary_imputation: most_frequent
+    categorical_imputation: most_frequent
+    add_missing_indicators: true
+    missing_indicator_threshold: 0.10
+
+  - name: median_indicators_no_drop
+    max_feature_missing_fraction:
+    numeric_imputation: median
+    binary_imputation: most_frequent
+    categorical_imputation: most_frequent
+    add_missing_indicators: true
+
+  - name: knn10_indicators_drop20
+    max_feature_missing_fraction: 0.20
+    numeric_imputation: knn
+    knn_neighbors: 10
+    knn_weights: distance
+    add_missing_indicators: true
+```
+
+Use `compatible_models` to restrict native missing values to estimators that
+support them. A configuration combining these policies with an enabled
+predictor-NA row filter is rejected.
+
 ## Pipeline Structure
 
 At launch time, the CLI does not hard-code model inputs. The YAML config
@@ -229,7 +298,7 @@ policies, split strategy, and output location.
 ```mermaid
 flowchart TD
     A["CLI: ml_benchmark/run_benchmark.py"] --> B["Load YAML config"]
-    B --> C["Build job matrix<br/>target x model x feature_view x feature_set"]
+    B --> C["Build job matrix<br/>target x model x feature_view x feature_set x missing policy"]
     C --> D{"Select jobs"}
     D -->|array-index| E["One Slurm/local job"]
     D -->|target/model/view/set filters| F["Filtered local jobs"]
@@ -243,8 +312,8 @@ flowchart TD
     K --> L["Remove active target, other configured targets,<br/>sample weight, and target_like_columns from X"]
     L --> M["Resolve feature_view and manual feature groups"]
     M --> N["Apply feature_policy drop columns/patterns"]
-    N --> O["Apply optional feature-NA row filter"]
-    O --> P["Outer split:<br/>training subset + held-out test set"]
+    N --> O["Stable group-hash split:<br/>development subset + held-out test set"]
+    O --> P["Hold test outcomes unless explicitly requested"]
     P --> Q["Infer numeric vs categorical columns from training columns"]
     Q --> R["Build sklearn Pipeline"]
 
@@ -252,7 +321,7 @@ flowchart TD
     S --> T["For each validation fold"]
     T --> U["Fit fold pipeline on fold-training rows only"]
     U --> V["BenchmarkPreprocessor"]
-    V --> W["Numeric path:<br/>IQR bounds -> qcut bins -> impute -> optional scale"]
+    V --> W["Train-fitted NA feature filter and indicators<br/>IQR -> qcut -> binary/continuous impute -> scale"]
     V --> X{"Categorical handling"}
     X -->|one_hot| Y["Impute categories -> OneHotEncoder"]
     X -->|native| Z["Impute categories -> keep strings for CatBoost"]
@@ -264,21 +333,25 @@ flowchart TD
     AC --> AD["Predict validation fold"]
     AD --> AE["Fold metrics and out-of-fold validation predictions"]
 
-    R --> AF["Final training pipeline"]
+    R --> AF["Final development-data pipeline"]
     AF --> AG["Fit on full training subset only"]
-    AG --> AH["Evaluate once on held-out test set"]
+    AG --> AH{"Explicit final-test run?"}
+    AH -->|yes| AO["Evaluate once on held-out test set"]
+    AH -->|no| AP["Keep test outcomes untouched"]
 
     AE --> AI["Write outputs"]
-    AH --> AI
+    AO --> AI
+    AP --> AI
     AI --> AJ["summary.json"]
     AI --> AK["cv_results.csv"]
     AI --> AL["validation_predictions.csv"]
-    AI --> AM["test_predictions.csv"]
+    AI --> AM["optional test_predictions.csv"]
     AI --> AN["diagnostics_manifest.json"]
 ```
 
 There are two leakage boundaries. First, the held-out test set is separated
-before validation and is not touched until final evaluation. Second, inside the
+before validation and is not touched unless final evaluation is explicitly
+requested. Second, inside the
 validation fold loop, IQR bounds, qcut bins, imputation values, one-hot
 categories, scaling parameters, correlation-filter decisions, feature-selection
 decisions, and model parameters are all fitted only on the fold-training rows.
@@ -397,8 +470,9 @@ when available.
 Optuna tuning is configured per benchmark job and is disabled by default.
 When enabled, each `target x model x feature_view x feature_set` job gets its
 own study and cached best-parameter file. Tuning is fitted and scored only
-inside the training subset created after the outer held-out test split. The
-held-out test set is evaluated once after tuning selects the final parameters.
+inside the development subset created after the outer held-out test split. The
+held-out test set remains untouched unless the chosen finalist is rerun with
+`--evaluate-test`.
 
 ```yaml
 tuning:

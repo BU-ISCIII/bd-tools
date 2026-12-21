@@ -18,6 +18,8 @@ from .types import (
     FeaturePolicySpec,
     FeatureSetSpec,
     FeatureViewSpec,
+    MissingDataPolicySpec,
+    EvaluationSpec,
     RowFilterSpec,
     ShapRFECVSpec,
     SplitSpec,
@@ -64,6 +66,42 @@ def _load_feature_sets(config: Dict[str, Any]) -> List[FeatureSetSpec]:
             )
         )
     return feature_sets
+
+
+def _load_missing_data_policies(config: Dict[str, Any]) -> List[MissingDataPolicySpec]:
+    """Load optional policies; an empty list preserves legacy job matrices."""
+    policies = []
+    for item in config.get("missing_data_policies", []) or []:
+        threshold = item.get("max_feature_missing_fraction")
+        indicator_threshold = float(item.get("missing_indicator_threshold", 0.10))
+        if threshold is not None and not 0.0 <= float(threshold) <= 1.0:
+            raise ValueError(
+                "max_feature_missing_fraction must be between 0 and 1."
+            )
+        if not 0.0 <= indicator_threshold <= 1.0:
+            raise ValueError("missing_indicator_threshold must be between 0 and 1.")
+        numeric_imputation = item.get("numeric_imputation")
+        if numeric_imputation not in {None, "median", "mean", "most_frequent", "knn", "none"}:
+            raise ValueError(
+                f"Unsupported numeric_imputation='{numeric_imputation}'."
+            )
+        policies.append(
+            MissingDataPolicySpec(
+                name=item["name"],
+                max_feature_missing_fraction=(
+                    None if threshold is None else float(threshold)
+                ),
+                numeric_imputation=numeric_imputation,
+                binary_imputation=item.get("binary_imputation", "most_frequent"),
+                categorical_imputation=item.get("categorical_imputation"),
+                add_missing_indicators=bool(item.get("add_missing_indicators", False)),
+                missing_indicator_threshold=indicator_threshold,
+                knn_neighbors=int(item.get("knn_neighbors", 10)),
+                knn_weights=item.get("knn_weights", "distance"),
+                compatible_models=list(item.get("compatible_models", [])),
+            )
+        )
+    return policies
 
 
 def _load_feature_groups(config: Dict[str, Any]) -> Dict[str, FeatureGroupSpec]:
@@ -194,6 +232,8 @@ def _load_split(config: Dict[str, Any]) -> SplitSpec:
         cv_splits=int(raw.get("cv_splits", 5)),
         random_state=int(raw.get("random_state", 42)),
         stratify=bool(raw.get("stratify", True)),
+        shared_across_jobs=bool(raw.get("shared_across_jobs", False)),
+        group_column=raw.get("group_column"),
     )
 
 
@@ -282,6 +322,19 @@ def _load_tuning(config: Dict[str, Any]) -> TuningSpec:
     )
 
 
+def _load_evaluation(config: Dict[str, Any]) -> EvaluationSpec:
+    raw = config.get("evaluation") or {}
+    selection_rule = raw.get("selection_rule", "one_standard_error")
+    if selection_rule not in {"best_cv", "one_standard_error"}:
+        raise ValueError(
+            "evaluation.selection_rule must be 'best_cv' or 'one_standard_error'."
+        )
+    return EvaluationSpec(
+        evaluate_test=bool(raw.get("evaluate_test", True)),
+        selection_rule=selection_rule,
+    )
+
+
 def load_config(path: str | Path) -> BenchmarkConfig:
     config_path = Path(path)
     raw = load_yaml(config_path)
@@ -289,7 +342,7 @@ def load_config(path: str | Path) -> BenchmarkConfig:
     model_feature_policies = _load_model_feature_policies(raw)
     feature_policies = _load_feature_policies(raw)
     _validate_model_feature_policies(models, model_feature_policies, feature_policies)
-    return BenchmarkConfig(
+    loaded = BenchmarkConfig(
         raw=raw,
         path=config_path,
         targets=_load_targets(raw),
@@ -299,8 +352,25 @@ def load_config(path: str | Path) -> BenchmarkConfig:
         feature_groups=_load_feature_groups(raw),
         feature_views=_load_feature_views(raw),
         feature_sets=_load_feature_sets(raw),
+        missing_data_policies=_load_missing_data_policies(raw),
         split=_load_split(raw),
         row_filters=_load_row_filters(raw),
         feature_selection=_load_feature_selection(raw),
         tuning=_load_tuning(raw),
+        evaluation=_load_evaluation(raw),
     )
+    if (
+        loaded.missing_data_policies
+        and loaded.row_filters.feature_na is not None
+        and loaded.row_filters.feature_na.enabled
+    ):
+        raise ValueError(
+            "feature_na_filter removes patients and makes missing-data policies "
+            "incomparable. Disable it and use max_feature_missing_fraction in "
+            "missing_data_policies instead."
+        )
+    if loaded.split.shared_across_jobs and not loaded.split.group_column:
+        raise ValueError(
+            "split.group_column is required when shared_across_jobs is true."
+        )
+    return loaded
