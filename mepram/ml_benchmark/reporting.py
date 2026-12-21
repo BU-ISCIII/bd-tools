@@ -541,6 +541,8 @@ def _write_validation_test_plots(
         fig.tight_layout()
         path = comparison_dir / f"validation_vs_test__{safe_target}.png"
         fig.savefig(path, dpi=160, bbox_inches="tight")
+        legacy_path = target_dir / path.name
+        fig.savefig(legacy_path, dpi=160, bbox_inches="tight")
         plt.close(fig)
         files.append(str(path))
 
@@ -598,6 +600,8 @@ def _write_validation_test_plots(
         fig.subplots_adjust(left=0.32, right=0.96, top=0.96, bottom=0.04, hspace=0.42)
         path = comparison_dir / f"validation_test_metric_bars__{safe_target}.png"
         fig.savefig(path, dpi=160, bbox_inches="tight")
+        legacy_path = target_dir / path.name
+        fig.savefig(legacy_path, dpi=160, bbox_inches="tight")
         plt.close(fig)
         files.append(str(path))
 
@@ -1879,6 +1883,10 @@ def _write_target_report_tables(
                 continue
             target_table = table.loc[table["target"].astype(str) == target].copy()
             target_table.to_csv(metrics_dir / f"{name}.csv", index=False)
+            # Keep the primary target-level comparison table at the target
+            # root as well as in metrics/, matching the public report layout.
+            if name == "job_comparison":
+                target_table.to_csv(target_dir / "job_comparison.csv", index=False)
     return target_dirs
 
 

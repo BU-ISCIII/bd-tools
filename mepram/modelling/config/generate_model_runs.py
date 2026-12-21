@@ -687,8 +687,6 @@ def benchmark_training_jobs(runs: dict, cfg: dict) -> list[dict]:
     }
     for stage, selected in runs.items():
         scope = selected.get("scope", BENCHMARK_STAGES.get(stage))
-        if (scope, selected.get("target")) in gate_targets_by_scope:
-            continue
         jobs.append({"stage": stage, "scope": scope, "selected": selected,
                      "name": benchmark_run_name(selected), "mode": "direct"})
     for pair in cfg.get("benchmark_staged_pairs", []):

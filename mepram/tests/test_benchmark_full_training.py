@@ -69,7 +69,8 @@ def test_exported_jobs_resolve_against_exact_benchmark_config() -> None:
         assert job.slug == run["job_slug"]
         assert job.feature_policy.iqr_outlier_handling == "train_fit"
         assert job.feature_policy.iqr_multiplier == 5.0
-        assert job.missing_data_policy.max_feature_missing_fraction == 0.4
+        assert job.missing_data_policy.name in {"knn10_drop50", "native_numeric_missing_drop50"}
+        assert job.missing_data_policy.max_feature_missing_fraction == 0.5
 
 
 def test_job_manifest_rejects_mismatched_slug() -> None:

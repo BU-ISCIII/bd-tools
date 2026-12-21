@@ -3628,6 +3628,15 @@ def fit_benchmark_level1(args, context, X_train, y_train, weights, output_dir):
     model = pipeline(params)
     fit_params = {"model__sample_weight": weights} if weights is not None else {}
     model.fit(X_train, y_train, **fit_params)
+    # Keep common fitted-estimator parameters discoverable on the calibration
+    # wrapper for backwards-compatible artifact inspection.  Newer sklearn
+    # versions expose these only on calibrated_classifiers_[0].estimator.
+    estimator = model[-1]
+    if hasattr(estimator, "calibrated_classifiers_"):
+        base = estimator.calibrated_classifiers_[0].estimator
+        for name, value in base.get_params(deep=False).items():
+            if not hasattr(estimator, name):
+                setattr(estimator, name, value)
     from mepram.ml_benchmark.runner import _shap_rfecv_history, _shap_rfecv_selected_features
     selector = model.named_steps["feature_selection"]
     _shap_rfecv_history(selector).to_csv(output_dir / "rfecv_history.csv", index=False)

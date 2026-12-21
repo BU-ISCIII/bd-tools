@@ -14,10 +14,13 @@ def read_json(path):
 
 def discover_runs(root):
     root = Path(root)
-    if any(root.glob('level*/summary.json')) or any(root.glob('target_*/summary.json')) or (root / 'stage1').is_dir() or (root / 'summary.json').is_file():
+    if (any(root.glob('level*/summary.json')) or
+            any(root.glob('target_*/summary.json')) or
+            (root / 'stage1').is_dir() or (root / 'summary.json').is_file()):
         return [root]
     return sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith('01-') and
                   (any(p.glob('level*/summary.json')) or any(p.glob('target_*/summary.json')) or
+                   any(p.rglob('target_*/summary.json')) or
                    (p / 'stage1').is_dir() or (p / 'summary.json').is_file()))
 
 

@@ -26,7 +26,10 @@ def test_cartesian_jobs_preserve_direct_and_legacy(tmp_path):
     direct = [j for j in jobs if j['mode'] == 'direct']
     staged = [j for j in jobs if j['mode'] == 'staged']
     assert len(direct) == len(manifest['runs'])
-    assert len(staged) == 9 * len(cfg['benchmark_staged_pairs'])
+    # Each 3x3 gate/endpoint Cartesian product is emitted twice: once at the
+    # selected operating point and once with the endpoint positive-recall
+    # target of 0.80.
+    assert len(staged) == 18 * len(cfg['benchmark_staged_pairs'])
     for pair in cfg['benchmark_staged_pairs']:
         matches = [j for j in staged if j['gate']['target'] == pair['gate_target']
                    and j['selected']['target'] == pair['target']]
