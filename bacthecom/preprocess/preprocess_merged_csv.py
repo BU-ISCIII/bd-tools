@@ -16,6 +16,12 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from bacthecom.episode_identity import add_episode_id
 
+# Public compatibility import: the target is source-neutral and is also used
+# by the SQLite pipeline. Existing CSV/Excel callers may continue importing it
+# from this legacy module while the implementation lives in preprocess_features.
+from bacthecom.preprocess import preprocess_features as _neutral_features
+from bacthecom.preprocess.preprocess_features import episode_duration_targets
+
 
 def slug(value: Any) -> str:
     value = unicodedata.normalize("NFKD", str(value).lower())
@@ -852,7 +858,7 @@ def apply_hospital_laboratory_corrections(frame: pd.DataFrame, settings: dict[st
     """Apply configured hospital-specific laboratory corrections and audit them."""
     corrections = []
     hospitals = frame["hospital"].astype("string").str.strip().str.casefold()
-    for rule in settings.get("laboratory_corrections", []):
+    for rule in (settings.get("laboratory_corrections") or []):
         hospital = str(rule["hospital"]).strip().casefold()
         column = str(rule["column"])
         operation = rule["operation"]
@@ -904,6 +910,19 @@ def apply_hospital_laboratory_corrections(frame: pd.DataFrame, settings: dict[st
         "rules": corrections,
         "policy": "Configured laboratory corrections are applied after missing-token normalization and before numeric predictor encoding. Rules are restricted by hospital and are recorded with row counts and value ranges.",
     }
+
+
+# Keep the legacy CSV module as a compatibility adapter. These source-neutral
+# rules are the single implementation used by both ingestion paths.
+slug = _neutral_features.slug
+parse_date = _neutral_features.parse_date
+consciousness_flag = _neutral_features.consciousness_flag
+resolve_polymicrobial_episodes = _neutral_features.resolve_polymicrobial_episodes
+HEPATOPATHY_SOURCE_COLUMNS = _neutral_features.HEPATOPATHY_SOURCE_COLUMNS
+hepatopathy_features = _neutral_features.hepatopathy_features
+mortality_values = _neutral_features.mortality_values
+mortality_targets = _neutral_features.mortality_targets
+create_hospitalization_duration_flags = _neutral_features.create_hospitalization_duration_flags
 
 
 def preprocess_csv(input_path: Path, output_path: Path, config: dict[str, Any], config_path: Path,

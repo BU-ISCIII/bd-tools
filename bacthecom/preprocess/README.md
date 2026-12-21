@@ -1,6 +1,19 @@
 # BACTHECOM preprocessing
 
-Prepare `RAW/merged_cohort.csv` with pandas 2+, numpy and PyYAML:
+The canonical workflow reads the normalized SQLite database by default. The
+same source-neutral feature rules can also be applied to an Excel-derived
+merged cohort through the legacy merge/CSV adapter.
+
+SQLite (default):
+
+```bash
+python DOC/bd-tools/bacthecom/preprocess/preprocess_pipeline.py \
+  --input-path DOC/bd-tools/bacthecom/playground/db_bacthecom.db \
+  --output-path ANALYSIS/01-PREPROCESS/sqlite_preprocessed.csv \
+  --config-path DOC/bd-tools/bacthecom/preprocess/config/preprocess_bacthecom.yml
+```
+
+Excel-derived merged CSV (compatibility path):
 
 ```bash
 python DOC/bd-tools/bacthecom/preprocess/preprocess_pipeline.py \
@@ -11,9 +24,10 @@ python DOC/bd-tools/bacthecom/preprocess/preprocess_pipeline.py \
 ```
 
 The project interpreter is `/home/ppascual/micromamba/envs/bacthecom_env/bin/python`.
-The pipeline dispatches CSV input to `preprocess_merged_csv.py`. SQLite processing
-remains supported by the existing entry point; the feature contract below applies
-to merged CSV input.
+The pipeline dispatches `.csv` input to the compatibility adapter and all other
+inputs to the SQLite loader. Shared transformations such as organism resolution,
+consciousness, hepatopathy, mortality, and episode-duration targets live in
+`preprocess_features.py` and are independent of the source format.
 
 ## Step 0: merge the raw hospital workbooks
 

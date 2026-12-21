@@ -415,7 +415,10 @@ def clinical_recoding(frame, settings, config, audit):
             audit.setdefault('unknown_categorical_values', {})[column] = int((text.notna() & values.isna()).sum())
             frame[column] = values.astype('Int64')
     if 'somnolencia_estupor_coma' in frame:
-        from preprocess_merged_csv import consciousness_flag
+        try:
+            from preprocess_features import consciousness_flag
+        except ImportError:  # pragma: no cover - package import path
+            from .preprocess_features import consciousness_flag
         frame['somnolencia_estupor_coma'] = consciousness_flag(original_consciousness)
     if 'control_foco' in frame:
         text = frame.control_foco.astype('string').str.strip().str.lower()

@@ -20,12 +20,23 @@ from typing import Any, Iterable
 import numpy as np
 import pandas as pd
 
-# Reuse the YAML-driven clinical adjudication used by the merged-CSV path.
-# The SQLite path must apply the same episode-level microorganism resolution.
+# Reuse source-neutral clinical rules for every ingestion path.
 try:
-    from preprocess_merged_csv import resolve_polymicrobial_episodes, slug
+    from preprocess_features import (
+        HEPATOPATHY_SOURCE_COLUMNS,
+        consciousness_flag,
+        hepatopathy_features,
+        resolve_polymicrobial_episodes,
+        slug,
+    )
 except ImportError:  # pragma: no cover - package import path
-    from .preprocess_merged_csv import resolve_polymicrobial_episodes, slug
+    from .preprocess_features import (
+        HEPATOPATHY_SOURCE_COLUMNS,
+        consciousness_flag,
+        hepatopathy_features,
+        resolve_polymicrobial_episodes,
+        slug,
+    )
 
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -260,6 +271,7 @@ def git_output(args: list[str]) -> str:
 def run_metadata(run_label: str) -> dict[str, str]:
     tracked = [
         "bacthecom/preprocess/preprocess_pipeline.py",
+        "bacthecom/preprocess/preprocess_features.py",
         "bacthecom/preprocess/preprocess_merged_csv.py",
         "bacthecom/preprocess/merging_cohort.py",
         "bacthecom/preprocess/preprocess_report.py",
@@ -1371,7 +1383,6 @@ def preprocess_comorbilidad(tables: dict[str, pd.DataFrame], metadata: dict[str,
         "puntaje_child_pugh",
     ]
 
-    from preprocess_merged_csv import HEPATOPATHY_SOURCE_COLUMNS, hepatopathy_features
     for column, values in hepatopathy_features(df).items():
         df[column] = values
 
@@ -1476,7 +1487,6 @@ def preprocess_signos_sintomas(tables: dict[str, pd.DataFrame], metadata: dict[s
     if "situacion_funcional_basal" in df.columns:
         df = df.drop(columns=["situacion_funcional_basal"])
     if "somnolencia_estupor_coma" in df.columns:
-        from preprocess_merged_csv import consciousness_flag
         df["somnolencia_estupor_coma"] = consciousness_flag(df["somnolencia_estupor_coma"])
 
     # Vital sign abnormality indicators from original notebook.
