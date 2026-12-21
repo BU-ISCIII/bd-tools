@@ -240,6 +240,9 @@ def export_logs(
     df.to_csv(summary_output_path, index=False)
     with detailed_output_path.open("w", encoding="utf-8") as fh:
         json.dump(detailed_records, fh, indent=2, ensure_ascii=False)
+    from mepram.production.feature_map import build_map
+    map_path = detailed_output_path.with_name(detailed_output_path.stem.replace("_log_detailed", "") + "_feature_map.json")
+    map_path.write_text(json.dumps(build_map(detailed_records), indent=2, ensure_ascii=False))
     return df
 
 

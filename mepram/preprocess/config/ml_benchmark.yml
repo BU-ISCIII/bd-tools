@@ -3,11 +3,11 @@
 # This file is intentionally both executable configuration and documentation.
 # The benchmark expands jobs as:
 #
-#   target x model x feature_view x feature_set
+#   target x model x feature_view x feature_set x missing_data_policy
 #
 # Example:
 #
-#   sepsis x logistic x raw_vitals x all_features
+#   sepsis x logistic x raw_vitals x all_features x median_drop50
 #
 # The runner keeps leakage-sensitive work inside sklearn-style pipelines:
 # imputation, qcut bin learning, IQR bounds, scaling, one-hot categories,
@@ -18,7 +18,7 @@
 data:
   # Analytical table used by the benchmark. This should already be the filtered
   # preprocessing output, not raw source tables.
-  path: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/01-PREPROCESS/20260520_otros/20260520_otros_filtered.csv
+  path: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/01-PREPROCESS/20260702_base_corrected/20260702_base_corrected_filtered.csv
 
   # Optional row weight column. If present, it is removed from X and passed as
   # sample_weight to estimators that accept it.
@@ -44,20 +44,55 @@ data:
     - resultado_inf_gnbselected
     - resultado_inf_gnball
     - resultado_hemo_multilabel
-    - all_cult_org
-    - dominant_all_cult_org
     - infected_yes_no
     - infected_yes_no_wother_cultures
     - bmr_etiologia
-    - fenotipo_resistencia
+    - dominant_all_cult_org
     - fenotipo_resistencia_individual
+    - fenotipo_resistencia
     - fenotipo_resistencia_grouped
     - resistente_cefalosporina
     - resistente_cefalosporina_multi
 
+  # Global predictors excluded before resolving feature views. These are
+  # identifiers, downstream clinical-state variables, or outcome-derived
+  # expansions that should never enter candidate selection.
+  feature_exclude_columns:
+    - fecha_nacimiento
+    - codigo_postal
+    - dag
+    - center
+    - ultima_fecha
+    - causa_inmunosupresion
+    - sofa
+    - qsofa
+    - hipotension
+    - shock_septico
+    - mujer_gestante
+    - hepatopatia
+    - vasopresores
+  feature_exclude_patterns:
+    - "all_cult_*_count"
+    - "all_cult_*_binary"
+    - "all_cult_bmr_*_binary"
+    - "all_cult_fenotipo_*_tuple"
+    - "hemo_*_binary"
+    - "hemo_bmr_*_binary"
+    - "hemo_fenotipo_*_tuple"
+    - "otros_cult_*"
+    - "otros_cult_bmr_*_binary"
+    - "otros_cult_fenotipo_*_tuple"
+    - "infprev_bmr_*_binary"
+    - "infprev_fenotipo_*_tuple"
+    - "colo_bmr_*_binary"
+    - "colo_fenotipo_*_tuple"
+    - "tipo_cancer_*"
+    - "tipo_hepatopatia_*"
+    - "*_missing"
+
 # Root output directory. Jobs are written to output_dir/jobs/<job_slug>/.
 # Aggregate and target-level reports are written to output_dir/reports/.
-output_dir: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output
+output_dir: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_BENCHMARK/01-ml_benchmark_output_drop50
 
 # Split controls.
 #
@@ -70,7 +105,7 @@ output_dir: /data/ucct/bi/research/20260330_MEPRAM-RESULTS_CNM_C/ANALYSIS/02-ML_
 split:
   strategy: cross_validation
   # Number of validation folds within the training subset.
-  cv_splits: 5
+  cv_splits: 3
   # Fraction held out as final test set.
   test_size: 0.35
   # Reserved for future explicit train/validation/test splits. Empty means not
@@ -80,6 +115,11 @@ split:
   random_state: 42
   # If true, stratify train/test and CV splits by y where possible.
   stratify: true
+  # Hash person_id into a stable development/test assignment. Every target,
+  # view, feature set, model, and missing-data policy therefore sees the same
+  # patient on the same side of the split without consulting an outcome.
+  shared_across_jobs: true
+  group_column: person_id
 
 # Row filtering happens before train/test splitting because it changes the
 # cohort definition. Keep filters disabled until the cohort rule is clinically
@@ -95,6 +135,8 @@ row_filters:
       enabled: true
       column: foco
       values:
+        - piel
+        - biliar
         - catéter venoso
         - vías altas respiratorias
         - cardiovascular
@@ -118,7 +160,10 @@ row_filters:
   # imputation: it removes rows before splitting, while imputation fills values
   # inside the model pipeline.
   feature_na_filter:
-    enabled: True
+    # Predictor-based patient removal is disabled: it changes the clinical
+    # population and makes policies/views incomparable. Feature missingness is
+    # handled by train-fitted missing_data_policies below.
+    enabled: false
     # Supported mode currently used by the runner: max_fraction.
     # A row is dropped if the selected feature subset has missingness above
     # max_missing_fraction.
@@ -130,6 +175,57 @@ row_filters:
       - "*"
     # Exact columns to exclude from the NA-row filter even if matched above.
     exclude_columns: []
+
+# Missing data is an explicit benchmark dimension. All policies disable missing
+# indicators and drop features with more than 40% missing values. Column removal
+# and imputer fitting happen on the current fold's training rows only.
+# Validation/test rows only receive the learned transformation.
+missing_data_policies:
+  - name: median_drop50
+    max_feature_missing_fraction: 0.50
+    numeric_imputation: median
+    binary_imputation: most_frequent
+    categorical_imputation: most_frequent
+    add_missing_indicators: false
+
+  - name: knn10_drop50
+    max_feature_missing_fraction: 0.50
+    numeric_imputation: knn
+    binary_imputation: most_frequent
+    categorical_imputation: most_frequent
+    knn_neighbors: 10
+    knn_weights: distance
+    add_missing_indicators: false
+    compatible_models:
+      - dummy_prior
+      - logistic
+      - logistic_qcut_only
+      - logistic_calibrated
+      - random_forest
+      - catboost
+      - catboost_calibrated
+      - lightgbm
+      - lightgbm_qcut_only
+      - lightgbm_calibrated
+      - xgboost
+
+  - name: native_numeric_missing_drop50
+    max_feature_missing_fraction: 0.50
+    numeric_imputation: none
+    # Current NumericFeatureBuilder leaves binary numeric NaNs unchanged too;
+    # this field is configured but bypassed by the native-missing path.
+    binary_imputation: most_frequent
+    categorical_imputation: most_frequent
+    add_missing_indicators: false
+    compatible_models:
+      - dummy_prior
+      - random_forest
+      - catboost
+      - catboost_calibrated
+      - lightgbm
+      - lightgbm_qcut_only
+      - lightgbm_calibrated
+      - xgboost
 
 # Prediction targets. Each target creates one set of jobs for every configured
 # model, feature_view, and feature_set.
@@ -197,15 +293,15 @@ targets:
     binary_negative_label: nonGNBall
     main_metric: average_precision
 
-  - name: resultado_hemo_coco_vs_gram_binary
-    type: binary
-    columns:
-      - resultado_hemo_grouped
-    positive_label: Coco gram+
-    binary_positive_values:
-      - Coco gram+
-    binary_negative_label: nonCocoGram
-    main_metric: average_precision
+  # - name: resultado_hemo_coco_vs_gram_binary
+  #   type: binary
+  #   columns:
+  #     - resultado_hemo_grouped
+  #   positive_label: Coco gram+
+  #   binary_positive_values:
+  #     - Coco gram+
+  #   binary_negative_label: nonCocoGram
+  #   main_metric: average_precision
 
   - name: resistente_cefalosporina
     type: binary
@@ -217,10 +313,6 @@ targets:
 # Active models here are intentionally reduced to keep the matrix manageable.
 # Commented models can be re-enabled later.
 models:
-  - name: dummy_uniform
-    feature_policy: tree_default
-  - name: dummy_stratified
-    feature_policy: tree_default
   - name: dummy_prior
     feature_policy: tree_default
   - name: logistic
@@ -245,6 +337,8 @@ models:
     feature_policy: tree_default
 
 # Model preprocessing policies.
+# All models use train-fitted one-hot encoding for categorical predictors,
+# including foco_<category> and ultimo_antib_<category> dummy columns.
 #
 # Policies define transformations applied inside each CV fold/train split.
 # Common parameters:
@@ -360,7 +454,7 @@ feature_policies:
     calibration:
       enabled: true
       method: sigmoid
-      cv: 3
+      cv: 5
       ensemble: true
 
   # Default numeric tree policy for LightGBM/XGBoost-style estimators:
@@ -422,14 +516,13 @@ feature_policies:
     calibration:
       enabled: true
       method: sigmoid
-      cv: 3
+      cv: 5
       ensemble: true
 
-  # CatBoost default: keep native categorical columns as strings and avoid
-  # scaling/qcut because CatBoost handles splits and categorical encoding.
+  # CatBoost uses the same dummy encoding as the other benchmark models.
   catboost_default:
-    require_numeric: false
-    categorical_handling: native
+    require_numeric: true
+    categorical_handling: one_hot
     scale: none
     impute_numeric: median
     impute_categorical: most_frequent
@@ -447,8 +540,8 @@ feature_policies:
 
   # CatBoost with final probability calibration.
   catboost_calibrated:
-    require_numeric: false
-    categorical_handling: native
+    require_numeric: true
+    categorical_handling: one_hot
     scale: none
     impute_numeric: median
     impute_categorical: most_frequent
@@ -464,12 +557,12 @@ feature_policies:
     calibration:
       enabled: true
       method: sigmoid
-      cv: 3
+      cv: 5
       ensemble: true
 
 # Feature groups define alternative codifications of the same clinical concept.
 #
-# The runner starts from feature_view.include_patterns, then for each group in a
+# The runner starts from feature_view\.include_patterns, then for each group in a
 # feature view:
 # - includes columns/patterns from the selected alternative;
 # - excludes columns/patterns from that same alternative.
@@ -778,7 +871,7 @@ feature_selection:
   cache_enabled: true
   shap_rfecv:
     # Internal selector CV folds inside the training split.
-    cv_splits: 2
+    cv_splits: 3
     # Fraction of remaining features removed each RFECV round.
     step_fraction: 0.50
     # Stop removing features once this floor is reached.
@@ -839,6 +932,12 @@ tuning:
     - lightgbm
     - lightgbm_qcut_only
     - lightgbm_calibrated
+
+# Screening ranks candidates exclusively from development-set CV. Run a chosen
+# finalist again with --evaluate-test for the single confirmatory evaluation.
+evaluation:
+  evaluate_test: false
+  selection_rule: one_standard_error
 
 # Local compute/runtime controls.
 compute:

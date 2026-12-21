@@ -361,8 +361,7 @@ def write_before_after_chart_png(
             fontsize=CHART_FONT_SIZES["value"],
         )
     fig.tight_layout()
-    fig.savefig(output_path, dpi=160)
-    plt.close(fig)
+    save_publication_figure(fig, output_path)
 
 
 def write_stacked_change_chart_png(
@@ -400,8 +399,7 @@ def write_stacked_change_chart_png(
     ax.grid(axis="x", alpha=0.25)
     ax.legend(loc="lower right", fontsize=CHART_FONT_SIZES["legend"])
     fig.tight_layout()
-    fig.savefig(output_path, dpi=160)
-    plt.close(fig)
+    save_publication_figure(fig, output_path)
 
 
 def write_missingness_chart_png(
@@ -436,8 +434,7 @@ def write_missingness_chart_png(
     ax.tick_params(axis="y", labelsize=15)
     ax.grid(axis="y", alpha=0.25)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=180, bbox_inches="tight", pad_inches=0.08)
-    plt.close(fig)
+    save_publication_figure(fig, output_path, bbox_inches="tight", pad_inches=0.08)
 
 
 def first_stage_by_column(
@@ -556,8 +553,7 @@ def write_grouped_missingness_chart_png(
     ax.grid(axis="y", alpha=0.25)
     ax.legend(title="Missingness band", title_fontsize=13, fontsize=12, loc="upper right")
     fig.tight_layout()
-    fig.savefig(output_path, dpi=180, bbox_inches="tight", pad_inches=0.08)
-    plt.close(fig)
+    save_publication_figure(fig, output_path, bbox_inches="tight", pad_inches=0.08)
     return plot_df
 
 
@@ -687,8 +683,126 @@ def write_variable_distribution_chart_png(
             fontsize=12,
         )
     fig.tight_layout()
-    fig.savefig(output_path, dpi=180, bbox_inches="tight", pad_inches=0.08)
+    save_publication_figure(fig, output_path, bbox_inches="tight", pad_inches=0.08)
+
+
+def save_publication_figure(
+    fig: plt.Figure,
+    output_path: Path,
+    *,
+    bbox_inches: str | None = None,
+    pad_inches: float | None = None,
+) -> None:
+    """Save a figure in raster and editable vector formats for publication."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    save_kwargs = {"bbox_inches": bbox_inches, "pad_inches": pad_inches}
+    save_kwargs = {key: value for key, value in save_kwargs.items() if value is not None}
+    fig.savefig(output_path.with_suffix(".png"), dpi=300, **save_kwargs)
+    fig.savefig(output_path.with_suffix(".pdf"), **save_kwargs)
+    fig.savefig(output_path.with_suffix(".svg"), **save_kwargs)
     plt.close(fig)
+
+
+def write_stage_change_composition_chart_png(
+    change_counts: pd.DataFrame,
+    *,
+    output_path: Path,
+    colors: dict[str, str],
+) -> None:
+    """Show which variable operations dominate each preprocessing stage."""
+    columns = ["created", "recoded", "transformed", "dropped"]
+    plot_df = filter_plot_stages(change_counts)[["table_name"] + columns].copy()
+    totals = plot_df[columns].sum(axis=1)
+    plot_df = plot_df.loc[totals.gt(0)].reset_index(drop=True)
+    if plot_df.empty:
+        return
+    totals = plot_df[columns].sum(axis=1)
+    proportions = plot_df[columns].div(totals.replace(0, 1), axis=0).mul(100)
+    fig, ax = plt.subplots(figsize=(10, max(5.5, len(plot_df) * 0.42 + 1.8)))
+    left = pd.Series(0.0, index=plot_df.index)
+    for column in columns:
+        values = proportions[column]
+        ax.barh(
+            plot_df["table_name"],
+            values,
+            left=left,
+            label=column.capitalize(),
+            color=colors[column],
+            edgecolor="white",
+            linewidth=0.5,
+        )
+        for index, value in values.items():
+            if value >= 8:
+                ax.text(left[index] + value / 2, index, f"{value:.0f}%", ha="center", va="center", fontsize=9, fontweight="bold")
+        left = left + values
+    ax.invert_yaxis()
+    ax.set_xlim(0, 100)
+    ax.set_xlabel("Share of logged variable operations (%)", fontsize=13, fontweight="bold")
+    ax.set_ylabel("Preprocessing stage", fontsize=13, fontweight="bold")
+    ax.set_title("Composition of preprocessing operations by stage", fontsize=16, fontweight="bold", pad=14)
+    ax.tick_params(axis="both", labelsize=11)
+    ax.grid(axis="x", alpha=0.2)
+    ax.legend(ncol=4, frameon=False, fontsize=10, loc="upper center", bbox_to_anchor=(0.5, -0.08))
+    fig.tight_layout()
+    save_publication_figure(fig, output_path, bbox_inches="tight", pad_inches=0.08)
+
+
+def write_missingness_before_after_chart_png(
+    full_df: pd.DataFrame,
+    filtered_df: pd.DataFrame,
+    *,
+    output_path: Path,
+    top_n: int = 20,
+) -> None:
+    """Compare the most incomplete variables before and after filtering."""
+    full_missing = full_df.isna().mean().mul(100)
+    filtered_missing = filtered_df.isna().mean().mul(100)
+    comparison = pd.DataFrame({"Before filtering": full_missing, "After filtering": filtered_missing}).fillna(0)
+    comparison["maximum"] = comparison.max(axis=1)
+    plot_df = comparison.nlargest(top_n, "maximum").sort_values("maximum")
+    fig, ax = plt.subplots(figsize=(10, max(6.5, len(plot_df) * 0.34 + 1.8)))
+    y = range(len(plot_df))
+    ax.barh([position - 0.18 for position in y], plot_df["Before filtering"], height=0.34, label="Before filtering", color=DEFAULT_COLORS["input"])
+    ax.barh([position + 0.18 for position in y], plot_df["After filtering"], height=0.34, label="After filtering", color=DEFAULT_COLORS["output"])
+    ax.set_yticks(list(y))
+    ax.set_yticklabels(plot_df.index, fontsize=10)
+    ax.set_xlim(0, 100)
+    ax.set_xlabel("Missing values (%)", fontsize=13, fontweight="bold")
+    ax.set_ylabel("Variable", fontsize=13, fontweight="bold")
+    ax.set_title("Missingness before and after preprocessing", fontsize=16, fontweight="bold", pad=14)
+    ax.tick_params(axis="x", labelsize=11)
+    ax.grid(axis="x", alpha=0.2)
+    ax.legend(frameon=False, fontsize=11, loc="lower right")
+    fig.tight_layout()
+    save_publication_figure(fig, output_path, bbox_inches="tight", pad_inches=0.08)
+
+
+def write_target_balance_chart_png(
+    target_class_counts: pd.DataFrame,
+    *,
+    output_path: Path,
+) -> None:
+    """Show class balance for the modelling targets used after preprocessing."""
+    plot_df = target_class_counts.copy()
+    if plot_df.empty:
+        return
+    plot_df = plot_df.loc[plot_df["class"].ne("Total")].copy()
+    models = list(dict.fromkeys(plot_df["model"].tolist()))
+    fig, axes = plt.subplots(len(models), 1, figsize=(10, max(5.5, len(models) * 2.0)), squeeze=False)
+    palette = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#D55E00"]
+    for axis, model in zip(axes[:, 0], models):
+        subset = plot_df.loc[plot_df["model"].eq(model)].sort_values("percent", ascending=True)
+        bars = axis.barh(subset["class"], subset["percent"], color=palette[: len(subset)])
+        axis.set_xlim(0, 100)
+        axis.set_title(model, loc="left", fontsize=13, fontweight="bold")
+        axis.set_xlabel("Class proportion (%)", fontsize=11, fontweight="bold")
+        axis.tick_params(axis="both", labelsize=10)
+        axis.grid(axis="x", alpha=0.2)
+        for bar, value in zip(bars, subset["percent"]):
+            axis.text(value + 1, bar.get_y() + bar.get_height() / 2, f"{value:.1f}%", va="center", fontsize=10, fontweight="bold")
+    fig.suptitle("Predictive-target class balance after preprocessing", fontsize=16, fontweight="bold", y=1.01)
+    fig.tight_layout()
+    save_publication_figure(fig, output_path, bbox_inches="tight", pad_inches=0.08)
 
 
 def predictive_target_summary(
@@ -1174,6 +1288,12 @@ def write_markdown_report(
             "",
             f"![Variable distribution by group]({report_link(chart_paths['variable_distribution'])})",
             "",
+            f"![Composition of preprocessing operations by stage]({report_link(chart_paths['operation_composition'])})",
+            "",
+            f"![Missingness before and after preprocessing]({report_link(chart_paths['missingness_before_after'])})",
+            "",
+            f"![Predictive target class balance]({report_link(chart_paths['target_balance'])})",
+            "",
             "## Most Feature-Creating Stages",
             "",
         ]
@@ -1348,6 +1468,9 @@ def build_report(
     variable_distribution_chart = (
         graphs_dir / "variable_distribution_filtered_vs_unfiltered.png"
     )
+    operation_composition_chart = graphs_dir / "operation_composition_by_stage.png"
+    missingness_before_after_chart = graphs_dir / "missingness_before_after.png"
+    target_balance_chart = graphs_dir / "predictive_target_class_balance.png"
 
     write_before_after_chart_png(
         summary,
@@ -1372,6 +1495,11 @@ def build_report(
     write_stacked_change_chart_png(
         change_counts,
         output_path=changes_chart,
+        colors=colors,
+    )
+    write_stage_change_composition_chart_png(
+        change_counts,
+        output_path=operation_composition_chart,
         colors=colors,
     )
     if filtered_df is not None:
@@ -1408,6 +1536,11 @@ def build_report(
             tables_dir / "variable_distribution_filtered_vs_unfiltered.csv",
             index=False,
         )
+        write_missingness_before_after_chart_png(
+            full_df,
+            filtered_df,
+            output_path=missingness_before_after_chart,
+        )
     target_summary = None
     target_class_counts = None
     evolution_summary = None
@@ -1423,6 +1556,10 @@ def build_report(
         target_class_counts.to_csv(
             tables_dir / "predictive_targets_class_counts.csv",
             index=False,
+        )
+        write_target_balance_chart_png(
+            target_class_counts,
+            output_path=target_balance_chart,
         )
         evolution_summary, evolution_class_counts = target_evolution_summary(
             filtered_df,
@@ -1471,6 +1608,9 @@ def build_report(
             "missingness": missingness_chart,
             "grouped_missingness": grouped_missingness_chart,
             "variable_distribution": variable_distribution_chart,
+            "operation_composition": operation_composition_chart,
+            "missingness_before_after": missingness_before_after_chart,
+            "target_balance": target_balance_chart,
         },
     )
     if build_summary_excel and full_dataset_path and filtered_dataset_path:
