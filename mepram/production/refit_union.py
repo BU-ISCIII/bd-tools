@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 from .evaluate_targets import read, digest, select_targets, features, evaluation_report
+from mepram.schema import SCHEMA_VERSION, canonical_manifest_role
 
 ROLES = ('sepsis', 'gate', 'etiology_subtype', 'resistance_subtype')
 
@@ -140,10 +141,13 @@ def prepare(selections, candidates, feature_map, source_config, database, output
         writer.writeheader(); writer.writerows(reader)
     config_path = output / 'benchmark_config.yml'
     config_path.write_text(yaml.safe_dump(config, sort_keys=False))
-    manifest = dict(version=1, training_mode='benchmark_modelling', benchmark_config=str(config_path),
+    manifest = dict(version=2, schema_version=SCHEMA_VERSION, training_mode='benchmark_modelling', benchmark_config=str(config_path),
                     benchmark_config_sha256=digest(config_path), runs=runs)
     (output / 'selected_runs.yml').write_text(yaml.safe_dump(manifest, sort_keys=False))
-    plan = dict(version=2, budget_per_component=budget, original_union=union,
+    plan = dict(version=3, schema_version=SCHEMA_VERSION, naming_contract={
+                    'components': ['sepsis', 'etiology', 'resistance'],
+                    'roles': {role: canonical_manifest_role(role) for role in ROLES}},
+                budget_per_component=budget, original_union=union,
                 training={'optuna_trials': trials, 'feature_selection': 'shap_rfecv'},
                 original_union_count=len(union), predictors=predictors, support_columns=sorted(support),
                 provisional=candidate_data['unions'][str(budget)]['provisional'],
@@ -338,7 +342,7 @@ def evaluate(experiment, audit):
             raise ValueError('Fitted model uses inputs outside the frozen union')
     output = experiment / 'evaluation'; output.mkdir(exist_ok=True)
     inventory = output / 'inventory.json'
-    inventory.write_text(json.dumps(dict(version=2, candidates=rows,
+    inventory.write_text(json.dumps(dict(version=3, schema_version=SCHEMA_VERSION, candidates=rows,
                                          cascades=collect_cascades(experiment / 'runs', rows)), indent=2))
     target = yaml.safe_load((experiment / 'selected_runs.yml').read_text())['runs']['etiology_subtype']['target']
     select_targets(inventory, output / 'selections', 0., True, target)

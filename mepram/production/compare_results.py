@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 
 from .evaluate_targets import read, digest
+from mepram.schema import (SCHEMA_VERSION, canonical_scope as schema_scope,
+                           canonical_manifest_role, canonical_target_role,
+                           evaluation_type)
 
 METRICS = ('average_precision', 'roc_auc', 'f1_macro', 'precision_macro', 'recall_macro',
            'precision_class_1', 'recall_class_1', 'accuracy')
@@ -26,7 +29,7 @@ PRIMARY_SCOPES = {'sepsis', 'infection_gate', 'etiology_subtype', 'resistance_ca
 
 
 def canonical_scope(name):
-    return SCOPE_NAMES.get(name, name)
+    return SCOPE_NAMES.get(name, schema_scope(name))
 
 
 def evaluations(index):
@@ -55,7 +58,9 @@ def evaluations(index):
             metrics.update({key: value for key, value in
                             binary_metrics_from_predictions(prediction).items()
                             if metrics.get(key) is None})
-        result[canonical_scope(role)] = dict(source_scope=role, target=row['target'], metrics=metrics, row=row,
+        result[canonical_scope(role)] = dict(source_scope=role,
+                            canonical_role=schema_scope(role), target_role=canonical_manifest_role(role),
+                            target=row['target'], metrics=metrics, row=row,
                             prediction=prediction,
                             conditional=conditional, threshold=summary.get('threshold'))
     for area, cascade in data.get('staged_selection', {}).items():
@@ -85,6 +90,7 @@ def evaluations(index):
         input_counts = {row.get('n_api_inputs') for row in component_rows
                         if row.get('n_api_inputs') is not None}
         result[canonical_scope(raw_scope)] = dict(source_scope=raw_scope,
+            canonical_role=schema_scope(raw_scope), target_role=canonical_target_role(cascade['target']),
             target=cascade['target'], metrics=cascade['final_metrics'],
             prediction=run/'cascade_predictions.csv', conditional=False,
             row={'n_api_inputs': next(iter(input_counts)) if len(input_counts) == 1 else None},
@@ -165,10 +171,12 @@ def compare(original, production, output, plan=None, baseline_name='04-EVALUATIO
             if positional_verified:
                 status = 'same_rows_and_labels' if left[1] == right[1] else 'different_rows_or_labels'
         comparison_class = 'primary' if name in PRIMARY_SCOPES else 'diagnostic'
-        scopes.append(dict(scope=name, source_scope=full['source_scope'], target=full['target'],
+        scopes.append(dict(scope=name, source_scope=full['source_scope'],
+            schema_version=SCHEMA_VERSION, canonical_role=full['canonical_role'],
+            target_role=full['target_role'], target=full['target'],
             comparison_class=comparison_class,
             evaluation_type=('conditional_subtype' if full['conditional'] else
-                             'full_cascade' if name.endswith('_cascade_full') else 'component'),
+                             evaluation_type(name)),
             cohort_status=status,
             original_rows=len(left[1]) if left else None, production_rows=len(right[1]) if right else None,
             original_input_count=full['row'].get('n_api_inputs'), production_input_count=reduced['row'].get('n_api_inputs'),
@@ -177,11 +185,13 @@ def compare(original, production, output, plan=None, baseline_name='04-EVALUATIO
         for metric in METRICS:
             old, new = full['metrics'].get(metric), reduced['metrics'].get(metric)
             comparable = status == 'same_rows_and_labels' and old is not None and new is not None
-            records.append(dict(scope=name, source_scope=full['source_scope'], comparison_class=comparison_class,
-                                target=full['target'], metric=metric, original=old, production=new,
+            records.append(dict(scope=name, source_scope=full['source_scope'],
+                                schema_version=SCHEMA_VERSION,
+                                canonical_role=full['canonical_role'], target_role=full['target_role'],
+                                comparison_class=comparison_class, target=full['target'], metric=metric, original=old, production=new,
                                 delta=new-old if comparable else None,
                                 loss=old-new if comparable else None, cohort_status=status))
-    result = dict(version=2, baseline_name=baseline_name, production_name=production_name,
+    result = dict(version=3, schema_version=SCHEMA_VERSION, baseline_name=baseline_name, production_name=production_name,
                   original_selections_sha256=digest(original),
                   production_selections_sha256=digest(production), scopes=scopes, metrics=records,
                   primary_scopes=sorted(PRIMARY_SCOPES),

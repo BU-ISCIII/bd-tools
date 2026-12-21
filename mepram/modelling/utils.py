@@ -49,7 +49,7 @@ def impute_missing_values(loaded_df: pd.DataFrame, exclude_cols: set) -> pd.Data
     """
     df_copy = loaded_df.drop(columns=list(exclude_cols), errors="ignore").copy()
     numeric_cols = df_copy.select_dtypes(include=["int", "float"]).columns.tolist()
-    cat_cols = df_copy.select_dtypes(include=["object", "category"]).columns.tolist()
+    cat_cols = df_copy.select_dtypes(include=["object", "string", "category"]).columns.tolist()
 
     binary_cols = [c for c in numeric_cols if set(df_copy[c].dropna().unique()) <= {0, 1}]
     # Ordinal clinical scores (low-cardinality) and continuous values both
@@ -114,7 +114,7 @@ def preprocess_train_test_features(
         raise ValueError("No feature columns remain after NA filtering.")
 
     numeric_cols = X_train.select_dtypes(include=["int", "float"]).columns.tolist()
-    cat_cols = X_train.select_dtypes(include=["object", "category"]).columns.tolist()
+    cat_cols = X_train.select_dtypes(include=["object", "string", "category"]).columns.tolist()
     binary_cols = [c for c in numeric_cols if set(X_train[c].dropna().unique()) <= {0, 1}]
     knn_cols = [c for c in numeric_cols if c not in binary_cols]
 

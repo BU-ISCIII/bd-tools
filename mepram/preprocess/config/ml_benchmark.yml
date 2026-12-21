@@ -14,6 +14,18 @@
 # correlation drops, feature selection, calibration, and estimator fitting are
 # fitted on training rows only and then applied to validation/test rows.
 
+# Versioned analytical contract. Raw clinical column names remain unchanged;
+# these names are used by manifests, reports and publication figures.
+schema_version: "1.0"
+naming:
+  components: [sepsis, etiology, resistance]
+  target_roles:
+    sepsis: sepsis
+    infected_yes_no_wother_cultures: infection_gate
+    resultado_inf_gnbselected_binary: etiology_gnb_selected
+    resultado_inf_gnball_binary: etiology_gnb_all
+    resistente_cefalosporina: resistance_cephalosporin
+
 # Data source and target leakage controls.
 data:
   # Analytical table used by the benchmark. This should already be the filtered

@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from mepram.schema import SCHEMA_VERSION
 
 
 def read(path):
@@ -69,7 +70,10 @@ def main():
     if not records:
         parser.error("No completed stage summaries found")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps({"version": 2, "candidates": records, "cascades": collect_cascades(args.root, records)}, indent=2, allow_nan=False))
+    args.output.write_text(json.dumps({"version": 3, "schema_version": SCHEMA_VERSION,
+                                       "candidates": records,
+                                       "cascades": collect_cascades(args.root, records)},
+                                      indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

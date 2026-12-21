@@ -8,6 +8,7 @@ import tempfile
 from importlib.metadata import distributions
 
 from .export_model import export, sha256
+from mepram.schema import SCHEMA_VERSION, canonical_manifest_role
 
 PREDICT = '''"""Import Predictor in your API, or run: python predict.py TARGET INPUT.csv OUTPUT.json."""
 import json
@@ -119,14 +120,43 @@ def build_release(selections, output, sample, image, audit=None, feature_map=Non
         installed = sorted({f"{d.metadata['Name']}=={d.version}" for d in distributions() if d.metadata['Name']})
         (release / 'requirements-snapshot.txt').write_text('\n'.join(installed) + '\n')
         targets = [e['target'] for e in entries]
-        manifest = dict(version=1, targets=targets, python=sys.version,
+        manifest = dict(version=2, schema_version=SCHEMA_VERSION, targets=targets,
+                        target_roles={entry['role']: canonical_manifest_role(entry['role'])
+                                      for entry in entries}, python=sys.version,
                         input_boundary='Preprocessed predictor records; see each model_metadata.json input_features.',
                         runtime_image_sha256=sha256(release / 'runtime.sif'))
         if staged:
-            manifest['cascades'] = {staged[area]['target']: dict(
-                gate_target=staged['etiology']['gate_target'], negative_label=staged[area]['negative_label'])
-                for area in ('etiology', 'resistance')}
-            manifest['selection_note'] = staged['note']
+            # A staged-selection manifest has existed in two forms: an old
+            # run-directory string and the current rich cascade dictionary.
+            # Direct etiology + staged resistance is valid and must not wrap
+            # the direct etiology endpoint in a cascade at export time.
+            gate_entry = next((e for e in entries if e.get('role') == 'gate'), None)
+            default_gate = (gate_entry or {}).get('target')
+            cascades = {}
+            for area in ('etiology', 'resistance'):
+                value = staged.get(area) if isinstance(staged, dict) else None
+                if not value:
+                    continue
+                if isinstance(value, str):
+                    aggregate = json.loads((Path(value) / 'aggregate_summary.json').read_text())
+                    endpoint = aggregate['stage2']['target']
+                    gate_target = aggregate['stage1']['target']
+                    negative = aggregate['cascade']['negative_label']
+                elif isinstance(value, dict) and value.get('run_dir'):
+                    endpoint = value['target']
+                    gate = value.get('gate') or {}
+                    gate_target = value.get('gate_target') or gate.get('target') or default_gate
+                    negative = value['negative_label']
+                else:
+                    # The direct-endpoint fallback stores ``subtype`` and
+                    # ``gate`` selections, but no cascade model.
+                    continue
+                if not gate_target:
+                    raise ValueError(f'Missing gate target for staged {area} selection')
+                cascades[endpoint] = dict(gate_target=gate_target, negative_label=negative)
+            if cascades:
+                manifest['cascades'] = cascades
+            manifest['selection_note'] = staged.get('note', staged.get('selection_mode', ''))
         evaluation = release / 'evaluation'
         evaluation.mkdir()
         shutil.copy2(selections, evaluation / selections.name)
@@ -151,7 +181,11 @@ def build_release(selections, output, sample, image, audit=None, feature_map=Non
         if staged:
             from .staged_selection import routing_signature
             for area in ('etiology', 'resistance'):
-                cascade = staged[area]
+                cascade = staged.get(area) if isinstance(staged, dict) else None
+                if cascade is None:
+                    continue
+                if not isinstance(cascade, dict) or not cascade.get('run_dir'):
+                    continue
                 if sha256(Path(cascade['run_dir']) / 'aggregate_summary.json') != cascade['aggregate_sha256']:
                     raise ValueError('Cascade metrics changed since selection')
                 if routing_signature(Path(cascade['gate']['stage_dir'])) != cascade['gate_signature']:

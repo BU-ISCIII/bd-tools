@@ -1125,7 +1125,7 @@ def _safe_model_feature_names(names: Sequence[str]) -> list[str]:
 
 
 def infer_column_types(df: pd.DataFrame) -> tuple[List[str], List[str]]:
-    categorical = df.select_dtypes(include=["object", "category", "bool"]).columns
+    categorical = df.select_dtypes(include=["object", "string", "category", "bool"]).columns
     numeric = [col for col in df.columns if col not in set(categorical)]
     return numeric, list(categorical)
 

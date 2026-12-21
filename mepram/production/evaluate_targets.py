@@ -9,6 +9,7 @@ from pathlib import Path
 
 from mepram.production.feature_report import save_report
 from mepram.production.select_model import select, save_selection
+from mepram.schema import SCHEMA_VERSION
 
 # Color-blind-friendly target palette. Pale variants keep unselected cells
 # visible without competing with selected target colors.
@@ -146,7 +147,7 @@ def select_targets(inventory, output, tolerance, overwrite,
         path = Path(entry['selection'])
         save_selection(path, entry['result'], overwrite)
         entry['selection_sha256'] = digest(path)
-    payload = dict(version=2, inventory_sha256=digest(inventory), targets=results,
+    payload = dict(version=3, schema_version=SCHEMA_VERSION, inventory_sha256=digest(inventory), targets=results,
                    staged_selection=dict(score=pair['score'], gate_weight=gate_weight, tolerance=tolerance,
                        metric='mean((1 - gate_weight) * final_cascade_AP + gate_weight * gate_AP) across endpoints',
                        evaluation_partition='holdout_reused_for_selection',

@@ -107,7 +107,7 @@ def suggest_catboost_params(trial, task_type: str):
 
 def _categorical_columns(X) -> list[str] | list[int]:
     if hasattr(X, "select_dtypes"):
-        return X.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
+        return X.select_dtypes(include=["object", "string", "category", "bool"]).columns.tolist()
     return []
 
 
