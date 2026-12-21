@@ -8,8 +8,7 @@ input_path: /data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/RAW/20261127_db_ba
 # Empirical treatment is derived from tto_antimicrobiano rows with
 # tipo_tratamiento=empirico. Keep disabled unless treatment exposure is an
 # explicitly permitted predictor for the modelling task.
-use_tto_empirico: true
-
+use_tto_empirico: false
 # Hospital-level cohort restriction, applied before preprocessing and merging.
 # The SQLite database uses centro=HUSC; merged CSVs commonly use hospital=sc.
 hospital_filter:
@@ -29,6 +28,12 @@ stratify_admission:
     uci: [uci]
     urgencias: [urgencias]
     general: [general]
+  # VH admission-area episodes are currently under review. Keep the generated
+  # admission-area indicators missing for VH/HUVH until the source episodes
+  # have been validated.
+  null_indicators_by_hospital:
+    hospitals: [VH, HUVH]
+    columns: [uci_admission, general_admission, urgencias_admission]
 episode_definition:
   base_admission_keys:
     - record_id

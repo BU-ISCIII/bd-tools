@@ -540,6 +540,34 @@ def create_hospitalization_duration_flags(df: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
+def nullify_configured_admission_area_indicators(
+    frame: pd.DataFrame, config: dict[str, Any]
+) -> pd.DataFrame:
+    """Set configured admission-area indicators to missing for selected hospitals."""
+    options = config.get("stratify_admission", {}).get("null_indicators_by_hospital", {}) or {}
+    hospitals = {
+        str(value).strip().casefold()
+        for value in options.get("hospitals", [])
+        if str(value).strip()
+    }
+    columns = [str(column) for column in options.get("columns", [])]
+    if not hospitals or not columns:
+        return frame
+
+    hospital_column = next(
+        (column for column in ("centro", "hospital", "hospital_cohort") if column in frame.columns),
+        None,
+    )
+    if hospital_column is None:
+        return frame
+
+    selected = frame[hospital_column].astype("string").str.strip().str.casefold().isin(hospitals)
+    for column in columns:
+        if column in frame.columns:
+            frame.loc[selected, column] = np.nan
+    return frame
+
+
 
 def choose_lab_transform_columns(lab_columns: list[str], config: dict[str, Any]) -> tuple[set[str], set[str]]:
     lab_config = config.get("features", {}).get("laboratory", {})
@@ -2556,6 +2584,7 @@ def merge_results(results: dict[str, PreprocessResult], metadata: dict[str, str]
             "urgencias": "urgencias_admission",
         }.items():
             base[output] = area.eq(source).astype(float).where(area.ne(""))
+        base = nullify_configured_admission_area_indicators(base, config)
 
     # Fill count-like variables created before the selected hemoculture.
     count_defaults = [

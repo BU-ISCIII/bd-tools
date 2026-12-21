@@ -1110,6 +1110,17 @@ def preprocess_csv(input_path: Path, output_path: Path, config: dict[str, Any], 
                 area_map = {"uci": "uci_admission", "general": "general_admission", "urgencias": "urgencias_admission"}
                 for label, feature in area_map.items():
                     encoded[feature] = normalized.eq(label).astype(float).where(normalized.isin(area_map))
+                null_options = config.get("stratify_admission", {}).get("null_indicators_by_hospital", {}) or {}
+                null_hospitals = {
+                    str(value).strip().casefold()
+                    for value in null_options.get("hospitals", [])
+                    if str(value).strip()
+                }
+                if "hospital" in frame.columns:
+                    selected_hospital = frame["hospital"].astype("string").str.strip().str.casefold().isin(null_hospitals)
+                    for feature in null_options.get("columns", []):
+                        if feature in encoded:
+                            encoded[feature] = encoded[feature].mask(selected_hospital)
                 categories[column] = list(area_map)
                 continue
             if column == "foco":
