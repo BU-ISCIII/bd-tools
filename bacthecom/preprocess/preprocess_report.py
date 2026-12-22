@@ -98,6 +98,16 @@ DEFAULT_REPORT_CONFIG = {
             },
         },
         {
+            "model": "Episode duration from admission",
+            "target_column": "duracion_episodio_ingreso",
+            "notes": "Duration from admission to death or discharge endpoint.",
+        },
+        {
+            "model": "Episode duration from hemoculture",
+            "target_column": "duracion_episodio_hemocultivo",
+            "notes": "Duration from selected hemoculture to death or discharge endpoint.",
+        },
+        {
             "model": "Hospitalization duration",
             "target_column": "duracion_hospitalizacion",
             "notes": "Regression target in days from the supplied hospitalization-duration field.",
@@ -131,6 +141,20 @@ DEFAULT_REPORT_CONFIG = {
             "target_columns": ["mortalidad_30_dias"],
             "count_mode": "single",
             "notes": "Admission-referenced 30-day mortality target.",
+        },
+        {
+            "domain": "Episode duration",
+            "target_version": "Admission to endpoint",
+            "target_columns": ["duracion_episodio_ingreso"],
+            "count_mode": "single",
+            "notes": "Duration from admission to death or discharge endpoint.",
+        },
+        {
+            "domain": "Episode duration",
+            "target_version": "Hemoculture to endpoint",
+            "target_columns": ["duracion_episodio_hemocultivo"],
+            "count_mode": "single",
+            "notes": "Duration from selected hemoculture to death or discharge endpoint.",
         },
         {
             "domain": "Episode duration",
@@ -168,6 +192,16 @@ DEFAULT_REPORT_CONFIG = {
                 "0": "No 30-day mortality",
                 "1": "30-day mortality",
             },
+        },
+        {
+            "section": "Episode duration from admission",
+            "description": "Duration from admission to death or discharge endpoint.",
+            "target_column": "duracion_episodio_ingreso",
+        },
+        {
+            "section": "Episode duration from hemoculture",
+            "description": "Duration from selected hemoculture to death or discharge endpoint.",
+            "target_column": "duracion_episodio_hemocultivo",
         },
         {
             "section": "Hospitalization duration",

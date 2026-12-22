@@ -29,7 +29,7 @@ def add_episode_id(frame, *, required=False, overwrite=False):
             raise ValueError(f'episode_id contains invalid dates in {column}')
         values[column] = parsed.dt.strftime('%Y-%m-%d')
     values['hospital'] = values['hospital'].str.upper()
-    ids = values.apply(lambda row: '_'.join(quote(str(value), safe='') for value in row), axis=1)
+    ids = values.apply(lambda row: '|'.join(quote(str(value), safe='') for value in row), axis=1)
     if ids.duplicated().any():
         raise ValueError('Duplicate episode_id: the four episode key columns must uniquely identify each row')
     if 'episode_id' in frame and not overwrite and not frame['episode_id'].astype('string').eq(ids).fillna(False).all():

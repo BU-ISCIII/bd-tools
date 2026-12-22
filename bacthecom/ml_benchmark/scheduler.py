@@ -98,7 +98,7 @@ def _missing_data_variants(raw: dict) -> list[dict]:
     variants = []
     for strategy in configured:
         strategy = str(strategy).lower()
-        if strategy not in {"median", "knn", "mice", "missforest", "native_nan", "masked_dae", "mixed_dae", "miwae"}:
+        if strategy not in {"mean", "median", "knn", "mice", "missforest", "native_nan", "masked_dae", "mixed_dae", "miwae"}:
             raise ValueError(f"Unsupported missing_data_strategy: {strategy}")
         if strategy == "native_nan":
             numeric_imputation = "native_nan"

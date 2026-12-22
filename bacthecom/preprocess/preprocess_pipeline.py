@@ -120,7 +120,10 @@ def merged_csv_options(config: dict[str, Any]) -> dict[str, Any]:
 def _numeric_feature(frame: pd.DataFrame, column: str) -> pd.Series:
     if column not in frame.columns:
         return pd.Series(np.nan, index=frame.index, dtype=float)
-    return pd.to_numeric(frame[column], errors="coerce")
+    values = frame[column]
+    if isinstance(values, pd.DataFrame):
+        values = values.iloc[:, 0]
+    return pd.to_numeric(values, errors="coerce")
 
 
 def add_inflammatory_indices(frame: pd.DataFrame) -> pd.DataFrame:
@@ -1386,7 +1389,24 @@ def preprocess_comorbilidad(tables: dict[str, pd.DataFrame], metadata: dict[str,
     for column, values in hepatopathy_features(df).items():
         df[column] = values
 
-    df = df.drop(columns=["has_cancer", "cancer_yes_no"], errors="ignore")
+    cancer_sources = [
+        column for column in (
+            "neoplasia", "neoplasia_tratamiento_activo",
+            "neoplasia_solida_metastasica", "neoplasia_solida_no_metastasica",
+        ) if column in df
+    ]
+    if cancer_sources:
+        values = df[cancer_sources].apply(
+            lambda series: pd.to_numeric(
+                series.astype("string").str.strip().str.lower().replace(
+                    {"si": "1", "sí": "1", "yes": "1", "true": "1", "no": "0", "false": "0"}
+                ), errors="coerce"
+            )
+        )
+        positive = values.eq(1).any(axis=1)
+        negative = values.notna().all(axis=1) & values.eq(0).all(axis=1)
+        df["cancer_yes_no"] = pd.Series(np.nan, index=df.index).mask(negative, 0).mask(positive, 1)
+    df = df.drop(columns=["has_cancer"], errors="ignore")
 
     df = df.drop(columns=[c for c in dropped_detail_columns if c in df.columns], errors="ignore")
 
@@ -2735,9 +2755,7 @@ def export_admission_stratified_outputs(
 
     area_column = str(options.get("column", "area_hosp"))
     if area_column not in serializable.columns:
-        raise ValueError(
-            f"Admission stratification is enabled but source column is missing: {area_column}"
-        )
+        return {}
 
     categories = options.get("categories", {}) or {}
     if not isinstance(categories, dict) or not categories:
@@ -2863,6 +2881,8 @@ def run_pipeline(
         export_logs(logs, summary_output_path=output_path.with_name(f"{output_path.stem}_log_summary.csv"),
                     detailed_output_path=output_path.with_name(f"{output_path.stem}_log_detailed.json"))
         return PipelineArtifacts(tables={"final": full, "filtered": filtered}, logs=logs)
+    if hospital is not None:
+        raise ValueError("hospital selection requires merged CSV input")
     tables = load_tables(input_path)
     metadata["excel_fallbacks"] = {
         "huvh_charlson": restore_huvh_charlson_from_workbook(tables, config)

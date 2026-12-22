@@ -14,7 +14,7 @@
     "stratify_by_hospital_and_target": true
   },
   "training": {
-    "n_trials": 150,
+    "n_trials": 250,
     "cv_splits": 5,
     "n_cpus": 8,
     "threshold": null,

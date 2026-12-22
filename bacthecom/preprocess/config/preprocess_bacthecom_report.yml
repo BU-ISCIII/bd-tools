@@ -35,7 +35,7 @@ feature_categories:
     patterns: [escala_karnofsky, barthel_inf_90, situacion_funcional_basal]
   Symptoms and signs:
     patterns: [fiebre, tos, dificultad_respirar, dolor_costal, disuria, polaquiuria, 'tenesmo*', dolor_fosa_renal, nauseas, vomitos, dolor_abdominal, diarrea, 'lesiones*', cefalea, dolores_articulares, temperatura, frec_cardiaca, frecuencia_respiratoria, 'tension_arterial*', saturacion_po2, taquicardia, taquipnea, hipotension, hipoxemia, hipotermia_hipertermia, duracion_sintoma, fecha_inicio_sintoma]
-  Focus and Severity:
+  Focus and severity:
     patterns: [foco_desconocido, foco, foco_other, 'foco__*', sepsis, shock_septico, qsofa, somnolencia_estupor_coma, organo_aparato]
   Admission:
     patterns: [uci_admission, general_admission, urgencias_admission]
@@ -97,20 +97,16 @@ predictive_targets:
       "1": "30-day mortality"
 
   - model: "Hospitalization duration"
+    target_column: duracion_episodio_ingreso
+    notes: Duration from admission to death or discharge endpoint.
+
+  - model: "Episode duration from hemoculture"
+    target_column: duracion_episodio_hemocultivo
+    notes: Duration from selected hemoculture to death or discharge endpoint.
+
+  - model: "Hospitalization duration"
     target_column: duracion_hospitalizacion
     notes: Regression target in days from the supplied hospitalization-duration field.
-
-  - model: "Prolonged stay - 7 days"
-    target_column: estancia_prolongada_7d
-    notes: Binary target indicating hospitalization duration of at least 7 days.
-
-  - model: "Prolonged stay - 14 days"
-    target_column: estancia_prolongada_14d
-    notes: Binary target indicating hospitalization duration of at least 14 days.
-
-  - model: "Prolonged stay - 30 days"
-    target_column: estancia_prolongada_30d
-    notes: Binary target indicating hospitalization duration of at least 30 days.
 
 
 target_evolution:
@@ -139,28 +135,22 @@ target_evolution:
     notes: "Admission-referenced 30-day mortality target."
 
   - domain: "Episode duration"
+    target_version: "Admission to endpoint"
+    target_columns: [duracion_episodio_ingreso]
+    count_mode: single
+    notes: Duration from admission to death or discharge endpoint.
+
+  - domain: "Episode duration"
+    target_version: "Hemoculture to endpoint"
+    target_columns: [duracion_episodio_hemocultivo]
+    count_mode: single
+    notes: Duration from selected hemoculture to death or discharge endpoint.
+
+  - domain: "Episode duration"
     target_version: "Hospitalization duration"
     target_columns: [duracion_hospitalizacion]
     count_mode: single
     notes: "Regression target from the supplied hospitalization-duration field."
-
-  - domain: "Hospitalization duration"
-    target_version: "At least 7 days"
-    target_columns: [estancia_prolongada_7d]
-    count_mode: single
-    notes: "Binary target derived from duracion_hospitalizacion."
-
-  - domain: "Hospitalization duration"
-    target_version: "At least 14 days"
-    target_columns: [estancia_prolongada_14d]
-    count_mode: single
-    notes: "Binary target derived from duracion_hospitalizacion."
-
-  - domain: "Hospitalization duration"
-    target_version: "At least 30 days"
-    target_columns: [estancia_prolongada_30d]
-    count_mode: single
-    notes: "Binary target derived from duracion_hospitalizacion."
 
 
 prediction_detail_sections:
@@ -192,18 +182,14 @@ prediction_detail_sections:
       "1": "30-day mortality"
 
   - section: "Hospitalization duration"
+    description: "Duration from admission to death or discharge endpoint."
+    target_column: duracion_episodio_ingreso
+
+  - section: "Episode duration from hemoculture"
+    description: "Duration from selected hemoculture to death or discharge endpoint."
+    target_column: duracion_episodio_hemocultivo
+
+  - section: "Hospitalization duration"
     description: "Regression target in days from the supplied hospitalization-duration field."
     target_column: duracion_hospitalizacion
-
-  - section: "Prolonged stay - 7 days"
-    description: "Binary target for hospitalization duration of at least 7 days."
-    target_column: estancia_prolongada_7d
-
-  - section: "Prolonged stay - 14 days"
-    description: "Binary target for hospitalization duration of at least 14 days."
-    target_column: estancia_prolongada_14d
-
-  - section: "Prolonged stay - 30 days"
-    description: "Binary target for hospitalization duration of at least 30 days."
-    target_column: estancia_prolongada_30d
 

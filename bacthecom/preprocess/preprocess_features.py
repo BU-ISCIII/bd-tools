@@ -89,7 +89,9 @@ def resolve_polymicrobial_episodes(organisms: pd.Series, options: dict[str, Any]
         elif key in lookup:
             result, status = lookup[key], "matched"
         else:
-            result, status = "polimicrobiano", "fallback_polymicrobial"
+            # Preserve the raw composite for multihot feature extraction. The
+            # audit status still records that no adjudicated combination matched.
+            result, status = value, "unlisted_combination"
         resolved.append(result)
         statuses.append(status)
         signatures.append(" + ".join(key))
@@ -172,7 +174,9 @@ def mortality_targets(frame: pd.DataFrame, config: dict[str, Any]) -> pd.DataFra
     settings = config.get("targets", {}).get("early_mortality", {})
     columns = settings.get("columns", {})
     days_from_admission = (death - parse_date(frame["fecha_ingreso"])).dt.days
-    for window in settings.get("windows_days", [7, 14, 30]):
+    for window in settings.get("windows_days", [14, 30]):
+        if int(window) == 7:
+            continue
         name = columns.get(f"admission_{window}", f"mortalidad_{window}_dias")
         values = pd.Series(np.nan, index=frame.index)
         values.loc[targets.mortalidad_any.eq(0)] = 0

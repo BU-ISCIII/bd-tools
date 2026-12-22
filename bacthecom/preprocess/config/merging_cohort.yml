@@ -51,14 +51,6 @@ hospitals:
     treatment_layout: wide
     review_file: 20260918_RE__Episodios_bacteriemia_centros/hemocultivos_clasificados_HUVR.xlsx
     sex_map: {HOMBRE: 0, MUJER: 1}
-  sc:
-    file: /data/ucct/bi/research/20260326_BACTHECOM-ML_PP_C/RAW/datos_BactHeCom_HUSC_Final_v6_final.xlsx
-    sheet: Hoja1
-    # This finalized export contains the episode/reviewed information in one
-    # flat sheet; there is no separate Hemocultivos review workbook.
-    review_file: null
-    treatment_layout: none
-    sex_map: {M: 0, F: 1}
 # Existing source sheets place transplant TOS before the cough symptom tos.
 # HUSC also repeats several microbiology/treatment descriptors by section.
 column_aliases:

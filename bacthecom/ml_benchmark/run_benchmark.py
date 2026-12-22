@@ -131,12 +131,16 @@ def main() -> None:
     if args.hospital is not None:
         config.raw.setdefault("data", {})["hospital_filter"] = args.hospital
     if args.impute_numeric is not None:
+        matrix = config.raw.setdefault("matrix", {})
+        matrix["imputation_methods"] = [args.impute_numeric]
         for policy in config.raw.get("feature_policies", {}).values():
             policy["impute_numeric"] = args.impute_numeric
         for name, policy in config.feature_policies.items():
             config.feature_policies[name] = replace(policy, impute_numeric=args.impute_numeric)
     if args.drop50 is not None:
         threshold = 0.50 if args.drop50 == "yes" else None
+        matrix = config.raw.setdefault("matrix", {})
+        matrix["missingness_scenarios"] = [{"max_feature_missing_fraction": threshold}]
         for policy in config.raw.get("feature_policies", {}).values():
             policy["max_feature_missing_fraction"] = threshold
         for name, policy in config.feature_policies.items():

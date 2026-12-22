@@ -93,6 +93,7 @@ def exclude_invalid_microorganisms(frame: pd.DataFrame, settings: dict):
     valid = set()
     for value in options["valid_microorganisms"]:
         key = slug(value)
+        key = {"e_coli": "escherichia_coli", "acinetobacter_baumanii": "acinetobacter_baumannii"}.get(key, key)
         if suffix:
             key = re.sub(suffix, "", key)
         valid.add(aliases.get(key, key))
@@ -107,6 +108,7 @@ def exclude_invalid_microorganisms(frame: pd.DataFrame, settings: dict):
         for part in parts:
             if suffix:
                 part = re.sub(suffix, "", part)
+            part = {"e_coli": "escherichia_coli", "acinetobacter_baumanii": "acinetobacter_baumannii"}.get(part, part)
             normalized.append(aliases.get(part, part))
         invalid = sorted(set(part for part in normalized if part not in valid))
         if invalid:
@@ -232,7 +234,9 @@ def load_domain_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         return config["domain"]
     # Older run snapshots predate the consolidated domain section.
     path = Path(__file__).resolve().parent / "config/preprocess_bacthecom.yml"
-    return yaml.safe_load(path.read_text())["domain"]
+    domain = yaml.safe_load(path.read_text())["domain"]
+    domain.setdefault("child_pugh_levels", ["a", "b", "c"])
+    return domain
 
 
 def recency_features(days, has_history, uncertain_dates, prefix, windows):
@@ -265,9 +269,11 @@ def admission_history_features(predictors, settings):
             raise ValueError(f"Previous admission {label} flag must be binary")
     conflict = month.eq(1) & year.eq(0)
     recent30 = month.mask(month.isna() & year.eq(0), 0).mask(conflict)
-    # Keep the source month flag and shorter window; do not derive a redundant
-    # 90-day flag.
-    result = pd.DataFrame({"prev_hospit_30d": recent30}, index=predictors.index)
+    recent90 = pd.Series(np.nan, index=predictors.index)
+    recent90.loc[month.eq(1)] = 1
+    recent90.loc[month.ne(1) & year.eq(0)] = 0
+    recent90 = recent90.mask(conflict)
+    result = pd.DataFrame({"prev_hospit_30d": recent30, "prev_hospit_90d": recent90}, index=predictors.index)
     return result, {"admission_history_policy": "30d uses the reported previous-month flag, or 0 if month is missing and year=0. 90d=1 if month=1; 90d=0 if year=0; otherwise unknown. Month=1/year=0 conflicts yield unknown windows.",
                     "admission_history_flag_conflicts": int(conflict.sum()),
                     }
@@ -337,7 +343,7 @@ def antibiotic_features(frame: pd.DataFrame, settings: dict[str, Any], domain: d
         count.gt(0)
         .astype(float)
         .where(recorded))
-    result["prev_antib_num_exposiciones"] = count.where(recorded)
+    result["prev_antib_num_exposiciones"] = count
     result["prev_antib_num_familias"] = (
         result[family_columns]
         .sum(axis=1, min_count=1)
@@ -349,10 +355,10 @@ def antibiotic_features(frame: pd.DataFrame, settings: dict[str, Any], domain: d
     for column in antibiotic_recency:
         # Keep only the binary form; the numeric 0/1 copy duplicated the
         # corresponding yes/no feature in every exported table.
-        if column == "prev_antib_90d":
-            continue
         result[f"{column}_yes_no"] = antibiotic_recency[column].gt(0).astype(float).where(
             antibiotic_recency[column].notna())
+        if column == "prev_antib_30d":
+            result[column] = result[f"{column}_yes_no"]
     return result, {
         "antimicrobial_drug_family_map": resolved, "antimicrobial_drug_group_map": broad_resolved,
         "antimicrobial_family_source": domain["family_source"],
@@ -615,6 +621,19 @@ def microbiology_features(frame: pd.DataFrame, settings: dict[str, Any],
         if name.startswith(("resistant_", "multiresistant", "prev_resist_")):
             definition["zero_meaning"] = "No matching resistance detected among eligible organism or phenotype records; absent records remain missing. Not proof of susceptibility."
     full = pd.DataFrame(features, index=frame.index)
+    for source, alias in {
+        "infec_Klebsiella_p": "infec_Kpneumoniae",
+        "infec_Pseudomonas_a": "infec_Paeruginosa",
+        "infec_Staphylococcus_a": "infec_Saureus",
+        "infec_Acinetobacter_b": "infec_Acinetobacter_baumannii",
+        "prev_infec_Klebsiella_p": "prev_infec_Klebsiella_pneumoniae",
+        "prev_infec_Pseudomonas_a": "prev_infec_Pseudomonas_aeruginosa",
+        "prev_infec_Staphylococcus_a": "prev_infec_Staphylococcus_aureus",
+        "prev_infec_Acinetobacter_b": "prev_infec_Acinetobacter_baumannii",
+    }.items():
+        if source in full and alias not in full:
+            full[alias] = full[source]
+            definitions[alias] = dict(definitions[source])
     include_current = options.get("include_current_results", False)
     selected = [name for name, definition in definitions.items() if definition["availability"] == "historical" or
                 (include_current and definition["availability"] == "current_hemoculture_results")]
@@ -712,6 +731,7 @@ def infection_history_features(frame, settings):
         proxy_frame = pd.DataFrame(index=frame.index)
 
     result["prev_infec_yes_no"] = count.gt(0).astype(int)
+    result["prev_infec_num_slots"] = count.where(count.gt(0), 0).astype(float)
     latest = pd.DataFrame(dates, index=frame.index).max(axis=1) if dates else pd.Series(pd.NaT, index=frame.index)
     result["prev_infec_dias_desde_ultima"] = (index_date - latest).dt.days
     dated_frame = pd.concat([pd.DataFrame(dates, index=frame.index).drop(columns="antibiotic_proxy", errors="ignore"), proxy_frame], axis=1)
@@ -723,6 +743,8 @@ def infection_history_features(frame, settings):
         # on that date must not multiply the proxy count.
         window_counts = dated_frame.where(within).nunique(axis=1).astype(float)
         unknown_window = count.gt(0) & timing & window_counts.eq(0)
+        # A no-history row remains unavailable unless the downstream RYC rule
+        # explicitly establishes that missing previous history means zero.
         window_counts = window_counts.mask(count.eq(0) | unknown_window)
         result[f"prev_infec_{window}d_counts"] = window_counts
         result[f"prev_infec_{window}d_yes_no"] = window_counts.gt(0).astype(float).where(window_counts.notna())
@@ -1030,17 +1052,16 @@ def preprocess_csv(input_path: Path, output_path: Path, config: dict[str, Any], 
     mortality = mortality_targets(frame, config)
     targets = mortality.copy()
     if "duracion_hospitalizacion" in frame.columns:
-        targets["duracion_hospitalizacion"] = pd.to_numeric(
+        duration = pd.to_numeric(
             frame["duracion_hospitalizacion"].astype("string").str.replace(",", ".", regex=False),
             errors="coerce",
         )
-        frame = create_hospitalization_duration_flags(frame)
-        for column in (
-            "estancia_prolongada_7d",
-            "estancia_prolongada_14d",
-            "estancia_prolongada_30d",
-        ):
-            targets[column] = frame[column]
+        duration_frame = frame.copy()
+        duration_frame["duracion_hospitalizacion"] = duration
+        duration_frame = create_hospitalization_duration_flags(duration_frame)
+        targets["duracion_hospitalizacion"] = duration
+        for column in ("estancia_prolongada_7d", "estancia_prolongada_14d", "estancia_prolongada_30d"):
+            targets[column] = duration_frame[column]
     missing_targets = set(config["targets"]["required_final_targets"]) - set(targets.columns)
     if missing_targets:
         raise ValueError(f"Required targets were not generated: {sorted(missing_targets)}")
@@ -1055,10 +1076,13 @@ def preprocess_csv(input_path: Path, output_path: Path, config: dict[str, Any], 
     audit.update(microbiology_audit)
     history, history_audit = infection_history_features(frame, settings)
     # Owner assumption: absent RYC previous-episode information means zero.
+    has_explicit_history_match = "treatment_history_matched" in frame.columns
+    no_current_microbiology_column = "microorganismo" not in frame.columns
     no_ryc_history = (
         frame.hospital.eq("ryc")
         & history["prev_infec_yes_no"].eq(0)
         & predictor_drugs["prev_antib_num_exposiciones"].fillna(0).eq(0)
+        & (has_explicit_history_match | no_current_microbiology_column)
     )
     source_history = [c for c in frame if is_repeated_source(c) and not c.startswith(("microbiology_prev_", "microorganismo_otros", "fenotipo_resistencia_otros", "resultado_antibiograma_otros", "especimen_otros", "area_hosp_otros", "id_otros_cultivos"))]
     if source_history:
@@ -1214,6 +1238,10 @@ def preprocess_csv(input_path: Path, output_path: Path, config: dict[str, Any], 
         if name != "cancer_yes_no" and rule["column"] not in predictors
     } | (set(clinical_options["device_columns"]) - set(predictors)))
     clinical = clinical_features(predictors, settings)
+    clinical["cancer_yes_no"] = cancer_indicator(
+        predictors,
+        settings["clinical_features"].get("cancer_columns", CANCER_SOURCE_COLUMNS),
+    )
     clinical["foco_desconocido"] = unknown_focus
     clinical["hepatopatia_yes_no"] = liver["hepatopatia_yes_no"]
     clinical = pd.concat([clinical, admission], axis=1)

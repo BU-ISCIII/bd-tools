@@ -59,13 +59,8 @@ targets:
       admission_30: mortalidad_30_dias
 
   required_final_targets:
-    - mortalidad_7_dias
     - mortalidad_14_dias
     - mortalidad_30_dias
-    - duracion_hospitalizacion
-    - estancia_prolongada_7d
-    - estancia_prolongada_14d
-    - estancia_prolongada_30d
 validation:
   require_unique_episode_keys: true
   validate_binary_targets: true
@@ -291,6 +286,15 @@ merged_csv:
   missing_tokens: ["", "NA", "N/A", "NaN", "nan", "NULL", "null", "None"]
   drop_columns_file: null
   categorical_columns: [foco, area_hosp]
+  clinical_features:
+    cancer_columns: [neoplasia, neoplasia_tratamiento_activo, neoplasia_solida_metastasica, neoplasia_solida_no_metastasica]
+    device_columns: [cateter_venoso, sonda_urinaria, sonda_nasogastrica, derivacion_ventriculoper, valvula_prot_cardiaca, portador_otros_disposit]
+    binary_rules:
+      taquicardia: {column: frec_cardiaca, gt: 100}
+      taquipnea: {column: frecuencia_respiratoria, ge: 22}
+      hipotension: {column: tension_arterial_sist, le: 100}
+      hipoxemia: {column: saturacion_po2, lt: 90}
+      hipotermia_hipertermia: {column: temperatura, lt: 36, gt: 38}
   # Five most frequent known foci in the pooled cohort; fixed across hospitals.
   main_focus_categories: [urinario, biliar, intraabdominal, cateter_venoso, pulmonar]
   infection_date_proxy_columns:
@@ -302,16 +306,16 @@ merged_csv:
   # Hospital-specific laboratory harmonization applied before numeric encoding.
   # Each rule is recorded in the generated *_audit.json and *_log_detailed.json.
   laboratory_corrections:
-    # - hospital: ryc
-    #   column: linfocitos
-    #   operation: upper_limit_to_nan
-    #   value: 4800
-    #   reason: "Treat lymphocyte values above 4800 as clinically implausible and set them to missing."
-    # - hospital: vh
-    #   column: proteina_c_reactiva
-    #   operation: multiply
-    #   value: 10
-    #   reason: "Apply the requested factor-of-10 correction because VH CRP source values are supplied in U/L rather than the target /dL convention."
+    - hospital: ryc
+      column: linfocitos
+      operation: upper_limit_to_nan
+      value: 4800
+      reason: "Treat lymphocyte values above 4800 as clinically implausible and set them to missing."
+    - hospital: vh
+      column: proteina_c_reactiva
+      operation: multiply
+      value: 10
+      reason: "Apply the requested factor-of-10 correction because VH CRP source values are supplied in U/L rather than the target /dL convention."
 
   # Preserve raw missingness; do not impute absent values during preprocessing.
   history_windows_days: [30, 90]
@@ -478,7 +482,7 @@ merged_csv:
       organism_aliases:
         staphyloccocus_aureus: staphylococcus_aureus
         staohyloccus_aureus: staphylococcus_aureus
-      annotation_suffix_pattern: (?:_(?:blee|carbapenemasa|cefamicinasa|mr|mdr|xdr|sarm|mrsa|ampc|y|res|resistente|a|meticilina))+$
+      annotation_suffix_pattern: (?:_(?:blee|carb|carbapenemasa|cefamicinasa|mr|mdr|xdr|sarm|mrsa|ampc|y|res|resistente|a|meticilina))+$
       resolved_organism_patterns:
         Otras_enterobacterias: ^otras_enterobacterias$
         Polimicrobiano: ^polimicrobiano$
@@ -658,7 +662,7 @@ merged_csv:
     Lincosamidas: Macrolidos_lincosamidas
     Tetraciclinas: Tetraciclinas
     Tigeciclina: Tetraciclinas
-    # Azoles: Antifungicos
+    Azoles: Antifungicos
     # Equinocandinas: Antifungicos
     # Polienos: Antifungicos
     AntiTuberculoso: Antituberculosos
@@ -706,6 +710,7 @@ merged_csv:
     J01XA01: vancomicina
 domain:
   config_name: bacthecom_merged_domain_config
+  child_pugh_levels: [a, b, c]
   config_version: 0.1.0
   family_source: domain.antimicrobial_groups (copied from MEPRAM; maintained in this
     YAML)
